@@ -5,7 +5,7 @@ import { runNotificationDeliveryCronBatch } from "@/lib/server/cron-jobs";
 export const runtime = "nodejs";
 export const maxDuration = 25;
 
-export async function POST(request: NextRequest) {
+async function handleCron(request: NextRequest) {
   if (!isAuthorizedCronRequest(request, process.env.CRON_SECRET)) {
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
   }
@@ -17,3 +17,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: false, error: "notification_delivery_failed" }, { status: 500 });
   }
 }
+
+export const GET = handleCron;
+export const POST = handleCron;
