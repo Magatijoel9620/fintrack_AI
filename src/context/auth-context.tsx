@@ -160,6 +160,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (refreshed) await syncProfile(refreshed);
     },
     logout: async () => {
+      if (user) {
+        try {
+          const push = await import("@/hooks/use-push-notifications");
+          await push.unregisterPushDeviceBeforeSignOut();
+        } catch (error) {
+          console.warn("Push device cleanup was skipped during sign-out", error);
+        }
+      }
       if (auth) await signOut(auth);
     },
   }), [user, accountProfile, loading]);

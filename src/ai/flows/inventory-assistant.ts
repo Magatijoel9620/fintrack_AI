@@ -5,6 +5,7 @@ import { z } from "genkit";
 import { getAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "@/lib/firebase-admin";
 import { getFirestore } from "firebase-admin/firestore";
+import { enforceAiRateLimit } from "@/lib/ai-security";
 
 const Input = z.object({
   idToken: z.string().min(100).max(6000),
@@ -37,13 +38,15 @@ export async function inventoryAssistant(input: z.infer<typeof Input>): Promise<
     const app = getFirebaseAdminApp("inventory-admin");
     let uid: string;
     try {
-      uid = (await getAuth(app).verifyIdToken(parsed.idToken)).uid;
+      uid = (await getAuth(app).verifyIdToken(parsed.idToken, true)).uid;
     } catch {
       return { error: "Your session needs refreshing. Please sign in again." };
     }
     if (uid !== parsed.businessId) {
       return { error: "You don't have access to this business data." };
     }
+
+    await enforceAiRateLimit(uid, "inventory", 10);
 
     const firestore = getFirestore(app);
     const business = await firestore.doc(`businesses/${uid}`).get();
@@ -104,6 +107,7 @@ export async function inventoryAssistant(input: z.infer<typeof Input>): Promise<
     if (message.includes("FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON") || message.includes("default credentials") || message.includes("Could not load the default credentials")) {
       return { error: "FinAI's secure data connection is not configured. Add Firebase Admin service-account credentials to the server environment." };
     }
+    if (message.includes("request limit")) return { error: message };
     return { error: "The AI assistant could not complete that request. Check the server AI configuration and try again." };
   }
 }

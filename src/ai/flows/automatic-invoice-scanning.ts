@@ -3,27 +3,28 @@
 import { getAI } from '@/ai/genkit';
 import { z } from 'genkit';
 import { verifyFirebaseIdToken } from '@/lib/verify-firebase-id-token';
+import { enforceAiRateLimit, isValidImageDataUri } from '@/lib/ai-security';
 
 const Input = z.object({
   idToken: z.string().min(100).max(6000),
-  invoiceDataUri: z.string().max(8_000_000),
+  invoiceDataUri: z.string().refine(isValidImageDataUri, 'Use a JPEG, PNG or WebP image up to 5 MB.'),
 });
 const Output = z.object({
-  supplier: z.string(),
-  invoiceNumber: z.string(),
-  date: z.string(),
+  supplier: z.string().max(160),
+  invoiceNumber: z.string().max(80),
+  date: z.string().max(10).refine((value) => value === '' || /^\d{4}-\d{2}-\d{2}$/.test(value), 'Date must be YYYY-MM-DD.'),
   items: z.array(z.object({
-    name: z.string(),
-    quantity: z.number(),
-    unitCost: z.number(),
-    sku: z.string(),
-  })),
-  subtotal: z.number(),
-  tax: z.number(),
-  total: z.number(),
+    name: z.string().max(160),
+    quantity: z.number().finite().min(0).max(1_000_000_000),
+    unitCost: z.number().finite().min(0).max(1_000_000_000_000),
+    sku: z.string().max(80),
+  })).max(100),
+  subtotal: z.number().finite().min(0).max(1_000_000_000_000),
+  tax: z.number().finite().min(0).max(1_000_000_000_000),
+  total: z.number().finite().min(0).max(1_000_000_000_000),
 });
 
-const InvoiceImageSchema = z.object({ invoiceDataUri: z.string().max(8_000_000) });
+const InvoiceImageSchema = z.object({ invoiceDataUri: z.string().refine(isValidImageDataUri, 'Invalid invoice image.') });
 type InvoiceImageInput = z.infer<typeof InvoiceImageSchema>;
 type InvoiceScanOutput = z.infer<typeof Output>;
 
@@ -57,6 +58,7 @@ Invoice: {{media url=invoiceDataUri}}`,
 export async function scanInvoice(input: z.infer<typeof Input>): Promise<InvoiceScanOutput> {
   const parsed = Input.safeParse(input);
   if (!parsed.success) throw new Error('Choose a smaller invoice image and try again.');
-  await verifyFirebaseIdToken(parsed.data.idToken);
+  const uid = await verifyFirebaseIdToken(parsed.data.idToken);
+  await enforceAiRateLimit(uid, 'invoice-scan', 5);
   return getInvoiceFlow()({ invoiceDataUri: parsed.data.invoiceDataUri });
 }

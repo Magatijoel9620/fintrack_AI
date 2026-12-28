@@ -49,10 +49,20 @@ function readServiceAccount(): ServiceAccountEnvironment | null {
  */
 export function getFirebaseAdminApp(name: string): App {
   const serviceAccount = readServiceAccount();
+  const configuredProjectId = process.env.FIREBASE_ADMIN_PROJECT_ID;
   const projectId =
-    process.env.FIREBASE_ADMIN_PROJECT_ID ||
+    configuredProjectId ||
     serviceAccount?.project_id ||
     process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+
+  if (serviceAccount && configuredProjectId && serviceAccount.project_id !== configuredProjectId) {
+    throw new Error('FIREBASE_ADMIN_PROJECT_ID does not match the service-account project_id.');
+  }
+
+  if (serviceAccount && process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID &&
+      serviceAccount.project_id !== process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase Admin credentials do not match NEXT_PUBLIC_FIREBASE_PROJECT_ID.');
+  }
 
   if (!projectId) {
     throw new Error('Set FIREBASE_ADMIN_PROJECT_ID for the server-side Firebase Admin SDK.');

@@ -22,17 +22,30 @@ import {
   writeBatch,
   query,
   where,
+  limit,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
+import { callTrustedTransaction } from "@/lib/trusted-transactions";
+import { allocateAccountPayment } from "@/lib/accounting";
 import { businessWritesAllowed } from "@/lib/subscription-policy.mjs";
 import {
   calculateTotals,
   calculateOutstandingBalance,
+  assertUniqueProductIds,
   calculateStockDelta,
   validatePaymentAmount,
   validatePaymentMethod,
   roundMoney,
 } from "@/lib/financial-integrity.mjs";
+import {
+  allocatePurchaseDiscount,
+  calculateWeightedAverageCost,
+  roundQuantity,
+  roundQuantityDelta,
+  roundUnitCost,
+  roundUnitPrice,
+  validateUnitQuantity,
+} from "@/lib/inventory-costing.mjs";
 import { useAuth } from "@/context/auth-context";
 import {
   Business,
@@ -42,6 +55,9 @@ import {
   Sale,
   StockMovement,
   AccountPayment,
+  CreditNote,
+  SalesReturn,
+  PurchaseReturn,
   Supplier,
   Currency,
   CURRENCY_SYMBOLS,
@@ -87,6 +103,9 @@ type State = {
   sales: Sale[];
   purchases: Purchase[];
   payments: AccountPayment[];
+  creditNotes: CreditNote[];
+  salesReturns: SalesReturn[];
+  purchaseReturns: PurchaseReturn[];
 };
 
 function emptyState(): State {
@@ -106,6 +125,9 @@ function emptyState(): State {
     sales: [],
     purchases: [],
     payments: [],
+    creditNotes: [],
+    salesReturns: [],
+    purchaseReturns: [],
   };
 }
 
@@ -114,7 +136,7 @@ interface InventoryContextValue extends State {
   categories: string[];
   currencySymbol: string;
   addProduct: (
-    p: Omit<Product, "id" | "businessId" | "createdAt" | "updatedAt">,
+    p: Omit<Product, "id" | "businessId" | "createdAt" | "updatedAt"> & { id?: string },
   ) => Promise<Product>;
   updateProduct: (p: Product) => Promise<void>;
   deleteProduct: (id: string) => Promise<void>;
@@ -124,15 +146,17 @@ interface InventoryContextValue extends State {
     type: StockMovement["type"],
     note?: string,
     reference?: string,
+    adjustmentDirection?: "increase" | "decrease",
+    requestId?: string,
   ) => Promise<void>;
   recordSale: (sale: {
-    invoiceNumber: string; customerId?: string;
+    id?: string; invoiceNumber: string; customerId?: string;
     items: Array<{ productId: string; productName: string; quantity: number; unitPrice: number }>;
     subtotal: number; discount: number; taxRate: number;
     paymentMethod: Sale["paymentMethod"]; amountPaid: number;
   }) => Promise<Sale>;
   recordPurchase: (purchase: {
-    invoiceNumber: string; supplierId?: string;
+    id?: string; invoiceNumber: string; supplierId?: string;
     items: Array<{ productId: string; productName: string; quantity: number; unitCost: number }>;
     subtotal: number; discount: number; taxRate: number;
     paymentMethod: Purchase["paymentMethod"]; amountPaid: number;
@@ -145,14 +169,14 @@ interface InventoryContextValue extends State {
   ) => Promise<void>;
   payments: AccountPayment[];
   recordAccountPayment: (
-    payment: Omit<AccountPayment, "id" | "businessId" | "createdAt">,
-  ) => Promise<void>;
+    payment: Omit<AccountPayment, "id" | "businessId" | "createdAt" | "allocations" | "allocationMethod"> & { id?: string },
+  ) => Promise<AccountPayment>;
   setCurrency: (currency: Currency) => Promise<void>;
   updateBusiness: (
     patch: Partial<
       Pick<
         Business,
-        "name" | "phone" | "email" | "address" | "taxNumber" | "logoUrl" | "currency"
+        "name" | "phone" | "email" | "address" | "taxNumber" | "logoUrl"
       >
     >,
   ) => Promise<void>;
@@ -265,6 +289,30 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       try {
         await seedBusiness();
         if (cancelled) return;
+
+        // One-time, owner-scoped migration for workspaces created before the
+        // currency lock existed. Firestore rules cannot query a collection for
+        // arbitrary existing records, so persist the lock before enabling UI
+        // writes for a legacy workspace that already has currency-bearing data.
+        const currentBusiness = await getDoc(businessRef);
+        if (currentBusiness.exists() && currentBusiness.data().currencyLocked !== true) {
+          const financialCollections = ["products", "sales", "purchases", "payments", "expenses"];
+          const activitySnapshots = await Promise.all(financialCollections.map((name) =>
+            getDocs(query(collection(firestore, "businesses", businessId, name), limit(1))),
+          ));
+          const hasSavedBudget = Number(currentBusiness.data().monthlyBudget ?? 0) > 0;
+          if (hasSavedBudget || activitySnapshots.some((snapshot) => !snapshot.empty)) {
+            await runTransaction(firestore, async (transaction) => {
+              const businessSnapshot = await transaction.get(businessRef);
+              if (!businessSnapshot.exists()) throw new Error("Business workspace could not be found during currency-lock migration.");
+              if (businessSnapshot.data().currencyLocked !== true) {
+                transaction.update(businessRef, { currencyLocked: true });
+              }
+            });
+          }
+        }
+        if (cancelled) return;
+
         unsubscribers.push(
           onSnapshot(
             businessRef,
@@ -356,6 +404,9 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             (d) => d as unknown as AccountPayment,
           ),
         );
+        unsubscribers.push(read<CreditNote>("creditNotes", (d) => d as unknown as CreditNote));
+        unsubscribers.push(read<SalesReturn>("salesReturns", (d) => d as unknown as SalesReturn));
+        unsubscribers.push(read<PurchaseReturn>("purchaseReturns", (d) => d as unknown as PurchaseReturn));
       } catch (e) {
         const errorDetails =
           typeof e === "object" && e !== null
@@ -404,90 +455,111 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   }, [firebaseMode, state.business.subscription]);
 
   const addProduct = useCallback(
-    async (input: Omit<Product, "id" | "businessId" | "createdAt" | "updatedAt">) => {
+    async (input: Omit<Product, "id" | "businessId" | "createdAt" | "updatedAt"> & { id?: string }) => {
       assertBusinessWriteAccess();
       if (!input.name?.trim() || !input.sku?.trim()) throw new Error("Product name and SKU are required.");
-      if (![input.costPrice, input.sellingPrice, input.quantity, input.reorderLevel].every((n) => Number.isFinite(n) && n >= 0)) throw new Error("Prices, stock and reorder level must be valid non-negative numbers.");
+      if (![input.costPrice, input.sellingPrice].every((n) => Number.isFinite(n) && n >= 0)) throw new Error("Prices must be valid non-negative numbers.");
+      const openingQuantity = validateUnitQuantity(input.quantity, input.unit, "Opening stock", true);
+      const reorderLevel = validateUnitQuantity(input.reorderLevel, input.unit, "Reorder level", true);
+      const openingCost = roundUnitCost(input.costPrice);
       const normalizedSku = input.sku.trim();
       if (state.products.some((item) => item.sku.trim().toLowerCase() === normalizedSku.toLowerCase())) throw new Error("That SKU already exists. Use a unique SKU.");
       if (input.barcode?.trim() && state.products.some((item) => item.barcode?.trim() === input.barcode?.trim())) throw new Error("That barcode is already assigned to another product.");
-      const productId = uid();
+      const productId = input.id || uid();
       const createdAt = now();
-      const movement: StockMovement | null = input.quantity > 0 ? {
-        id: uid(), businessId, productId, productName: input.name.trim(),
-        type: "opening", quantity: input.quantity, reference: "Opening stock",
-        createdAt, createdBy: user?.uid,
-      } : null;
-      const product: Product & { lastStockMovementId?: string } = {
-        ...input, name: input.name.trim(), sku: normalizedSku,
-        id: productId, businessId, createdAt, updatedAt: createdAt,
-        ...(movement ? { lastStockMovementId: movement.id } : {}),
+      const product: Product = {
+        ...input,
+        name: input.name.trim(),
+        sku: normalizedSku,
+        costPrice: openingCost,
+        sellingPrice: roundUnitPrice(input.sellingPrice),
+        quantity: openingQuantity,
+        reorderLevel,
+        id: productId,
+        businessId,
+        createdAt,
+        updatedAt: createdAt,
       };
       const firestore = db;
       if (firebaseMode && firestore) {
-        const batch = writeBatch(firestore);
-        batch.set(doc(firestore, "businesses", businessId, "products", product.id), stripUndefined(product));
-        if (movement) batch.set(doc(firestore, "businesses", businessId, "stockMovements", movement.id), stripUndefined(movement));
-        await batch.commit();
-      } else {
-        setState((current) => {
-          const next = { ...current, products: [product, ...current.products], movements: movement ? [movement, ...current.movements] : current.movements };
-          persistLocal(next);
-          return next;
+        const saved = await callTrustedTransaction<Product & { lastStockMovementId?: string }>("createProduct", {
+          ...stripUndefined(product),
+          expectedCurrency: state.business.currency,
         });
+        toast({ title: "Product added", description: `${saved.name} is now in your inventory.` });
+        return saved;
       }
+      const movement: StockMovement | null = openingQuantity > 0 ? {
+        id: uid(), businessId, productId, productName: product.name,
+        type: "opening", quantity: openingQuantity, previousQuantity: 0, newQuantity: openingQuantity,
+        unitCost: openingCost, reference: "Opening stock", createdAt, createdBy: user?.uid,
+      } : null;
+      const localProduct = { ...product, ...(movement ? { lastStockMovementId: movement.id } : {}) };
+      setState((current) => {
+        const next = {
+          ...current,
+          business: { ...current.business, currencyLocked: true },
+          products: [localProduct, ...current.products],
+          movements: movement ? [movement, ...current.movements] : current.movements,
+        };
+        persistLocal(next);
+        return next;
+      });
       toast({ title: "Product added", description: `${product.name} is now in your inventory.` });
-      return product;
+      return localProduct;
     },
-    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.products, toast, user?.uid],
+    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.products, toast, user?.uid],
   );
 
   const updateProduct = useCallback(
     async (product: Product) => {
       assertBusinessWriteAccess();
       if (!product.id || !product.name?.trim() || !product.sku?.trim()) throw new Error("Product name and SKU are required.");
-      if (![product.costPrice, product.sellingPrice, product.quantity, product.reorderLevel].every((n) => Number.isFinite(n) && n >= 0)) throw new Error("Prices, stock and reorder level must be valid non-negative numbers.");
+      if (![product.costPrice, product.sellingPrice].every((n) => Number.isFinite(n) && n >= 0)) throw new Error("Prices must be valid non-negative numbers.");
+      const validatedQuantity = validateUnitQuantity(product.quantity, product.unit, "Stock quantity", true);
+      const validatedReorderLevel = validateUnitQuantity(product.reorderLevel, product.unit, "Reorder level", true);
+      const validatedCostPrice = roundUnitCost(product.costPrice);
+      const validatedSellingPrice = roundUnitPrice(product.sellingPrice);
       if (state.products.some((item) => item.id !== product.id && item.sku.trim().toLowerCase() === product.sku.trim().toLowerCase())) throw new Error("That SKU already exists. Use a unique SKU.");
       if (product.barcode?.trim() && state.products.some((item) => item.id !== product.id && item.barcode?.trim() === product.barcode?.trim())) throw new Error("That barcode is already assigned to another product.");
-      const updated = { ...product, name: product.name.trim(), sku: product.sku.trim(), updatedAt: now() };
       const previous = state.products.find((item) => item.id === product.id);
       if (!previous) throw new Error("Product not found. Refresh the inventory and try again.");
+      const hasStockHistory = Boolean(previous.lastStockMovementId) || previous.quantity > 0 || state.movements.some((item) => item.productId === product.id);
+      if (hasStockHistory && previous.unit !== product.unit) throw new Error("A product unit cannot change after stock movements exist. Create a new product with the correct unit instead.");
+      if (hasStockHistory && roundUnitCost(previous.costPrice) !== validatedCostPrice) throw new Error("Average cost is maintained automatically from purchase receipts. Record a purchase to update inventory cost.");
+      if (roundQuantityDelta(validatedQuantity - previous.quantity) !== 0) throw new Error("Use Stock Movements to change on-hand stock so a reason is recorded in the audit trail.");
+      const updated = {
+        ...product,
+        costPrice: validatedCostPrice,
+        sellingPrice: validatedSellingPrice,
+        quantity: validatedQuantity,
+        reorderLevel: validatedReorderLevel,
+        name: product.name.trim(),
+        sku: product.sku.trim(),
+        updatedAt: now(),
+      };
       const firestore = db;
       if (firebaseMode && firestore) {
-        await runTransaction(firestore, async (tx) => {
-          const productRef = doc(firestore, "businesses", businessId, "products", product.id);
-          const snapshot = await tx.get(productRef);
-          if (!snapshot.exists()) throw new Error("Product not found. Refresh the inventory and try again.");
-          const stored = snapshot.data() as Product;
-          const delta = roundMoney(updated.quantity - Number(stored.quantity));
-          if (delta !== 0) {
-            const movement: StockMovement = {
-              id: uid(), businessId, productId: product.id, productName: updated.name,
-              type: "adjustment", quantity: delta, reference: "Product edit stock adjustment",
-              note: "Quantity changed from product editor", createdAt: now(), createdBy: user?.uid,
-            };
-            tx.update(productRef, {
-              ...stripUndefined({ ...updated, lastStockMovementId: movement.id }),
-              ...(product.barcode === undefined ? { barcode: deleteField() } : {}),
-            });
-            tx.set(doc(firestore, "businesses", businessId, "stockMovements", movement.id), stripUndefined(movement));
-          } else {
-            tx.update(productRef, {
-              ...stripUndefined(updated),
-              ...(product.barcode === undefined ? { barcode: deleteField() } : {}),
-            });
-          }
+        await callTrustedTransaction<Product>("updateProduct", {
+          ...stripUndefined(updated),
+          expectedQuantity: previous.quantity,
+          expectedCurrency: state.business.currency,
         });
       } else {
-        const delta = roundMoney(updated.quantity - previous.quantity);
+        const delta = roundQuantityDelta(updated.quantity - previous.quantity);
         const movement: StockMovement | null = delta !== 0 ? {
           id: uid(), businessId, productId: product.id, productName: updated.name,
-          type: "adjustment", quantity: delta, reference: "Product edit stock adjustment",
-          note: "Quantity changed from product editor", createdAt: now(), createdBy: user?.uid,
+          type: previous.quantity === 0 && !previous.lastStockMovementId ? "opening" : "adjustment",
+          quantity: delta, previousQuantity: previous.quantity, newQuantity: updated.quantity,
+          unitCost: updated.costPrice,
+          reference: previous.quantity === 0 && !previous.lastStockMovementId ? "Opening stock" : "Product edit stock adjustment",
+          note: previous.quantity === 0 && !previous.lastStockMovementId ? undefined : "Quantity changed from product editor",
+          createdAt: now(), createdBy: user?.uid,
         } : null;
         setState((current) => {
           const next = {
             ...current,
+            business: { ...current.business, currencyLocked: true },
             products: current.products.map((item) => item.id === product.id ? { ...updated, ...(movement ? { lastStockMovementId: movement.id } : {}) } : item),
             movements: movement ? [movement, ...current.movements] : current.movements,
           };
@@ -497,7 +569,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       }
       toast({ title: "Product updated", description: product.name });
     },
-    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.products, toast, user?.uid],
+    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.movements, state.products, toast, user?.uid],
   );
 
   const deleteProduct = useCallback(
@@ -514,41 +586,47 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   );
 
   const adjustStock = useCallback(
-    async (productId: string, quantity: number, type: StockMovement["type"], note?: string, reference?: string) => {
+    async (productId: string, quantity: number, type: StockMovement["type"], note?: string, reference?: string, adjustmentDirection: "increase" | "decrease" = "decrease", requestId?: string) => {
       assertBusinessWriteAccess();
       const product = state.products.find((item) => item.id === productId);
       if (!product) throw new Error("Product not found");
-      const amount = Math.abs(quantity);
-      const delta = calculateStockDelta(type, amount);
+      const amount = validateUnitQuantity(Math.abs(quantity), product.unit, "Movement quantity");
+      if ((type === "adjustment" || type === "damage") && !note?.trim()) throw new Error("Add a reason for this stock adjustment or damage entry.");
+      const delta = roundQuantityDelta(calculateStockDelta(type, amount, adjustmentDirection));
+      const movementId = requestId || uid();
       const firestore = db;
       if (firebaseMode && firestore) {
-        await runTransaction(firestore, async (tx) => {
-          const productRef = doc(firestore, "businesses", businessId, "products", productId);
-          const snapshot = await tx.get(productRef);
-          if (!snapshot.exists()) throw new Error("Product not found. Refresh inventory and try again.");
-          const stored = snapshot.data() as Product;
-          const nextQuantity = roundMoney(Number(stored.quantity) + delta);
-          if (nextQuantity < 0) throw new Error("Not enough stock available");
-          const movement: StockMovement = {
-            id: uid(), businessId, productId, productName: String(stored.name), type,
-            quantity: delta, note, reference, createdAt: now(), createdBy: user?.uid,
-          };
-          tx.update(productRef, { quantity: nextQuantity, updatedAt: now(), lastStockMovementId: movement.id });
-          tx.set(doc(firestore, "businesses", businessId, "stockMovements", movement.id), stripUndefined(movement));
+        await callTrustedTransaction<StockMovement>("adjustStock", {
+          id: movementId,
+          productId,
+          quantity: amount,
+          type,
+          direction: adjustmentDirection,
+          ...(note ? { note } : {}),
+          ...(reference ? { reference } : {}),
+          expectedCurrency: state.business.currency,
         });
       } else {
-        const nextQuantity = roundMoney(product.quantity + delta);
+        const nextQuantity = roundQuantity(product.quantity + delta);
         if (nextQuantity < 0) throw new Error("Not enough stock available");
-        const movement: StockMovement = { id: uid(), businessId, productId, productName: product.name, type, quantity: delta, note, reference, createdAt: now(), createdBy: user?.uid };
+        const movement: StockMovement = {
+          id: movementId, businessId, productId, productName: product.name, type,
+          quantity: delta, previousQuantity: product.quantity, newQuantity: nextQuantity,
+          unitCost: roundUnitCost(product.costPrice), note, reference, createdAt: now(), createdBy: user?.uid,
+        };
         setState((current) => {
-          const next = { ...current, products: current.products.map((item) => item.id === productId ? { ...item, quantity: nextQuantity, updatedAt: now(), lastStockMovementId: movement.id } : item), movements: [movement, ...current.movements] };
+          const next = {
+            ...current,
+            products: current.products.map((item) => item.id === productId ? { ...item, quantity: nextQuantity, updatedAt: now(), lastStockMovementId: movement.id } : item),
+            movements: [movement, ...current.movements],
+          };
           persistLocal(next);
           return next;
         });
       }
       toast({ title: "Stock updated", description: `${product.name}: ${delta > 0 ? "+" : ""}${delta} ${product.unit}` });
     },
-    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.products, toast, user?.uid],
+    [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.products, toast, user?.uid],
   );
 
   const addSupplier = useCallback(
@@ -583,7 +661,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   );
 
   const recordSale = useCallback(async (input: {
-    invoiceNumber: string; customerId?: string;
+    id?: string; invoiceNumber: string; customerId?: string;
     items: Array<{ productId: string; productName: string; quantity: number; unitPrice: number }>;
     subtotal: number; discount: number; taxRate: number;
     paymentMethod: Sale["paymentMethod"]; amountPaid: number;
@@ -592,75 +670,77 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     if (!user || !businessId) throw new Error("Sign in before recording a sale.");
     if (!input.invoiceNumber.trim()) throw new Error("Invoice number is required.");
     const paymentMethod = validatePaymentMethod(input.paymentMethod) as Sale["paymentMethod"];
-    if (new Set(input.items.map((item) => item.productId)).size !== input.items.length) {
-      throw new Error("Each product may appear only once in a sale.");
-    }
-    const saleId = uid();
+    assertUniqueProductIds(input.items, "sale");
+    const saleId = input.id || uid();
     const firestore = db;
-    if (!firebaseMode || !firestore) {
-      const productsById = new Map(state.products.map((product) => [product.id, product]));
-      const normalized = input.items.map((item) => {
-        const product = productsById.get(item.productId);
-        if (!product) throw new Error(`Product not found: ${item.productName}`);
-        if (!product.isActive) throw new Error(`${product.name} is archived.`);
-        if (product.quantity < item.quantity) throw new Error(`Insufficient stock for ${product.name}.`);
-        return { ...item, unitPrice: product.sellingPrice, unitCost: product.costPrice };
+
+    if (firebaseMode && firestore) {
+      const saved = await callTrustedTransaction<Sale>("recordSale", {
+        id: saleId,
+        invoiceNumber: input.invoiceNumber.trim(),
+        ...(input.customerId ? { customerId: input.customerId } : {}),
+        items: input.items.map(({ productId, quantity }) => ({ productId, quantity })),
+        discount: input.discount,
+        taxRate: input.taxRate,
+        paymentMethod,
+        amountPaid: input.amountPaid,
+        expectedCurrency: state.business.currency,
       });
-      const totals = calculateTotals({ items: normalized, priceField: "unitPrice", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
-      if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit sale must be paid in full.");
-      if (paymentMethod === "credit" && !input.customerId) throw new Error("Select a customer for a credit sale.");
-      const sale: Sale = { id: saleId, businessId, invoiceNumber: input.invoiceNumber.trim(), ...(input.customerId ? { customerId: input.customerId } : {}), items: totals.items.map((item, index) => ({ ...item, productName: normalized[index].productName, unitCost: normalized[index].unitCost })), subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total, paymentMethod, amountPaid: totals.amountPaid, createdAt: now() };
-      const movements: StockMovement[] = totals.items.map((item, index) => ({ id: uid(), businessId, productId: item.productId, productName: normalized[index].productName, type: "sale", quantity: -item.quantity, reference: sale.invoiceNumber, referenceType: "sale", referenceId: saleId, createdAt: now(), createdBy: user.uid }));
-      setState((current) => { const next = { ...current, sales: [sale, ...current.sales], products: current.products.map((product) => { const item = totals.items.find((line) => line.productId === product.id); return item ? { ...product, quantity: roundMoney(product.quantity - item.quantity) } : product; }), movements: [...movements, ...current.movements] }; persistLocal(next); return next; });
-      return sale;
+      toast({ title: "Sale recorded", description: `${saved.invoiceNumber} • ${CURRENCY_SYMBOLS[state.business.currency]}${saved.total.toFixed(2)}` });
+      return saved;
     }
 
-    const productRefs = input.items.map((item) => doc(firestore, "businesses", businessId, "products", item.productId));
-    let savedSale!: Sale;
-    await runTransaction(firestore, async (tx) => {
-      const refsToRead = [...productRefs];
-      const customerRef = input.customerId ? doc(firestore, "businesses", businessId, "customers", input.customerId) : null;
-      if (customerRef) refsToRead.push(customerRef);
-      const snapshots = await Promise.all(refsToRead.map((ref) => tx.get(ref)));
-      const productSnapshots = snapshots.slice(0, productRefs.length);
-      productSnapshots.forEach((snapshot, index) => {
-        if (!snapshot.exists()) throw new Error(`Product not found: ${input.items[index].productName}`);
-        if (snapshot.data()?.isActive === false) throw new Error(`${snapshot.data()?.name ?? input.items[index].productName} is archived.`);
-      });
-      const customerSnapshot = customerRef ? snapshots[productRefs.length] : null;
-      if (customerRef && !customerSnapshot?.exists()) throw new Error("The selected customer no longer exists.");
-      if (paymentMethod === "credit" && !customerRef) throw new Error("Select a customer for a credit sale.");
-      const normalized = productSnapshots.map((snapshot, index) => {
-        const product = snapshot.data() as Product;
-        const requested = input.items[index];
-        if (Number(product.quantity) < requested.quantity) throw new Error(`Insufficient stock for ${product.name}.`);
-        return { productId: productRefs[index].id, productName: product.name, quantity: requested.quantity, unitPrice: product.sellingPrice, unitCost: product.costPrice };
-      });
-      const totals = calculateTotals({ items: normalized, priceField: "unitPrice", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
-      if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit sale must be paid in full.");
-      const createdAt = now();
-      const movements: StockMovement[] = totals.items.map((item, index) => ({ id: uid(), businessId, productId: item.productId, productName: normalized[index].productName, type: "sale", quantity: -item.quantity, reference: input.invoiceNumber.trim(), referenceType: "sale", referenceId: saleId, createdAt, createdBy: user.uid } as StockMovement));
-      savedSale = { id: saleId, businessId, invoiceNumber: input.invoiceNumber.trim(), ...(input.customerId ? { customerId: input.customerId } : {}), items: totals.items.map((item, index) => ({ ...item, productName: normalized[index].productName, unitCost: roundMoney(normalized[index].unitCost) })), subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total, paymentMethod, amountPaid: totals.amountPaid, createdAt };
-      (savedSale as Sale & { stockMovementIds: string[] }).stockMovementIds = movements.map((movement) => movement.id);
-      totals.items.forEach((item, index) => {
-        tx.update(productRefs[index], { quantity: roundMoney(Number(productSnapshots[index].data()?.quantity) - item.quantity), updatedAt: createdAt, lastStockMovementId: movements[index].id });
-        tx.set(doc(firestore, "businesses", businessId, "stockMovements", movements[index].id), stripUndefined(movements[index]));
-      });
-      // Touch the customer document in the same transaction as the sale.
-      // This serializes customer-account payments against new invoices without
-      // requiring query reads inside a Web SDK transaction (which are unsupported).
-      if (customerRef && customerSnapshot?.exists()) {
-        const revision = readAccountRevision(customerSnapshot.data()?.accountRevision);
-        tx.update(customerRef, { accountRevision: revision + 1, lastTransactionAt: createdAt });
-      }
-      tx.set(doc(firestore, "businesses", businessId, "sales", saleId), stripUndefined(savedSale));
+    const productsById = new Map(state.products.map((product) => [product.id, product]));
+    const normalized = input.items.map((item) => {
+      const product = productsById.get(item.productId);
+      if (!product) throw new Error(`Product not found: ${item.productName}`);
+      if (!product.isActive) throw new Error(`${product.name} is archived.`);
+      const quantity = validateUnitQuantity(item.quantity, product.unit, `Sale quantity for ${product.name}`);
+      if (product.quantity < quantity) throw new Error(`Insufficient stock for ${product.name}.`);
+      return { ...item, quantity, unitPrice: product.sellingPrice, unitCost: product.costPrice, unit: product.unit, stockBefore: product.quantity };
     });
-    toast({ title: "Sale recorded", description: `${savedSale.invoiceNumber} • ${CURRENCY_SYMBOLS[state.business.currency]}${savedSale.total.toFixed(2)}` });
-    return savedSale;
-  }, [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.products, toast, user]);
+    const totals = calculateTotals({ items: normalized, priceField: "unitPrice", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
+    if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit sale must be paid in full.");
+    if (paymentMethod === "credit" && !input.customerId) throw new Error("Select a customer for a credit sale.");
+    if (input.customerId && !state.customers.some((customer) => customer.id === input.customerId)) throw new Error("The selected customer no longer exists.");
+    const createdAt = now();
+    const movements: StockMovement[] = totals.items.map((item, index) => ({
+      id: uid(), businessId, productId: item.productId, productName: normalized[index].productName,
+      type: "sale", quantity: -item.quantity, previousQuantity: normalized[index].stockBefore,
+      newQuantity: roundQuantity(normalized[index].stockBefore - item.quantity),
+      unitCost: roundUnitCost(normalized[index].unitCost), reference: input.invoiceNumber.trim(),
+      referenceType: "sale", referenceId: saleId, createdAt, createdBy: user.uid,
+    }));
+    const sale: Sale = {
+      id: saleId, businessId, invoiceNumber: input.invoiceNumber.trim(),
+      ...(input.customerId ? { customerId: input.customerId } : {}),
+      items: totals.items.map((item, index) => ({ ...item, productName: normalized[index].productName, unitCost: roundUnitCost(normalized[index].unitCost) })),
+      subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total,
+      paymentMethod, amountPaid: totals.amountPaid, stockMovementIds: movements.map((movement) => movement.id), createdAt,
+    };
+    setState((current) => {
+      const next = {
+        ...current,
+        business: { ...current.business, currencyLocked: true },
+        sales: [sale, ...current.sales],
+        products: current.products.map((product) => {
+          const itemIndex = totals.items.findIndex((line) => line.productId === product.id);
+          return itemIndex < 0 ? product : {
+            ...product,
+            quantity: movements[itemIndex].newQuantity ?? product.quantity,
+            lastStockMovementId: movements[itemIndex].id,
+          };
+        }),
+        movements: [...movements, ...current.movements],
+      };
+      persistLocal(next);
+      return next;
+    });
+    return sale;
+  }, [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.customers, state.products, toast, user]);
 
   const recordPurchase = useCallback(async (input: {
-    invoiceNumber: string; supplierId?: string;
+    id?: string; invoiceNumber: string; supplierId?: string;
     items: Array<{ productId: string; productName: string; quantity: number; unitCost: number }>;
     subtotal: number; discount: number; taxRate: number;
     paymentMethod: Purchase["paymentMethod"]; amountPaid: number;
@@ -668,112 +748,126 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     assertBusinessWriteAccess();
     if (!user || !businessId) throw new Error("Sign in before recording a purchase.");
     if (!input.invoiceNumber.trim()) throw new Error("Supplier invoice number is required.");
+    assertUniqueProductIds(input.items, "purchase");
     const paymentMethod = validatePaymentMethod(input.paymentMethod ?? "credit") as Purchase["paymentMethod"];
-    if (new Set(input.items.map((item) => item.productId)).size !== input.items.length) throw new Error("Each product may appear only once in a purchase.");
-    const purchaseId = uid();
+    const purchaseId = input.id || uid();
     const firestore = db;
-    if (!firebaseMode || !firestore) {
-      const productsById = new Map(state.products.map((product) => [product.id, product]));
-      const normalized = input.items.map((item) => {
-        const product = productsById.get(item.productId);
-        if (!product) throw new Error(`Product not found: ${item.productName}`);
-        return { ...item, productName: product.name, unitCost: item.unitCost };
+
+    if (firebaseMode && firestore) {
+      const saved = await callTrustedTransaction<Purchase>("recordPurchase", {
+        id: purchaseId,
+        invoiceNumber: input.invoiceNumber.trim(),
+        ...(input.supplierId ? { supplierId: input.supplierId } : {}),
+        items: input.items.map(({ productId, quantity, unitCost }) => ({ productId, quantity, unitCost })),
+        discount: input.discount,
+        taxRate: input.taxRate,
+        paymentMethod,
+        amountPaid: input.amountPaid,
+        expectedCurrency: state.business.currency,
       });
-      const totals = calculateTotals({ items: normalized, priceField: "unitCost", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
-      if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit purchase must be paid in full.");
-      if (totals.amountPaid < totals.total && !input.supplierId) throw new Error("Select a supplier for an outstanding purchase balance.");
-      const purchase: Purchase = { id: purchaseId, businessId, invoiceNumber: input.invoiceNumber.trim(), ...(input.supplierId ? { supplierId: input.supplierId } : {}), items: totals.items.map((item, index) => ({ ...item, productName: normalized[index].productName })), subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total, paymentMethod, amountPaid: totals.amountPaid, createdAt: now() };
-      const movements: StockMovement[] = totals.items.map((item, index) => ({ id: uid(), businessId, productId: item.productId, productName: normalized[index].productName, type: "purchase", quantity: item.quantity, reference: purchase.invoiceNumber, referenceType: "purchase", referenceId: purchaseId, unitCost: item.unitCost, createdAt: now(), createdBy: user.uid }));
-      setState((current) => { const next = { ...current, purchases: [purchase, ...current.purchases], products: current.products.map((product) => { const item = totals.items.find((line) => line.productId === product.id); return item ? { ...product, quantity: roundMoney(product.quantity + item.quantity), costPrice: item.unitCost } : product; }), movements: [...movements, ...current.movements] }; persistLocal(next); return next; });
-      return purchase;
+      toast({ title: "Purchase recorded", description: `${saved.invoiceNumber} added to stock.` });
+      return saved;
     }
 
-    const productRefs = input.items.map((item) => doc(firestore, "businesses", businessId, "products", item.productId));
-    let savedPurchase!: Purchase;
-    await runTransaction(firestore, async (tx) => {
-      const refsToRead = [...productRefs];
-      const supplierRef = input.supplierId ? doc(firestore, "businesses", businessId, "suppliers", input.supplierId) : null;
-      if (supplierRef) refsToRead.push(supplierRef);
-      const snapshots = await Promise.all(refsToRead.map((ref) => tx.get(ref)));
-      const productSnapshots = snapshots.slice(0, productRefs.length);
-      productSnapshots.forEach((snapshot, index) => {
-        if (!snapshot.exists()) throw new Error(`Product not found: ${input.items[index].productName}`);
-        if (snapshot.data()?.isActive === false) throw new Error(`${snapshot.data()?.name ?? input.items[index].productName} is archived.`);
-      });
-      const supplierSnapshot = supplierRef ? snapshots[productRefs.length] : null;
-      if (supplierRef && !supplierSnapshot?.exists()) throw new Error("The selected supplier no longer exists.");
-      const normalized = productSnapshots.map((snapshot, index) => ({ productId: productRefs[index].id, productName: String(snapshot.data()?.name ?? input.items[index].productName), quantity: input.items[index].quantity, unitCost: input.items[index].unitCost }));
-      const totals = calculateTotals({ items: normalized, priceField: "unitCost", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
-      if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit purchase must be paid in full.");
-      if (totals.amountPaid < totals.total && !supplierRef) throw new Error("Select a supplier for an outstanding purchase balance.");
-      const createdAt = now();
-      const movements: StockMovement[] = totals.items.map((item, index) => ({ id: uid(), businessId, productId: item.productId, productName: normalized[index].productName, type: "purchase", quantity: item.quantity, reference: input.invoiceNumber.trim(), referenceType: "purchase", referenceId: purchaseId, unitCost: item.unitCost, createdAt, createdBy: user.uid } as StockMovement));
-      savedPurchase = { id: purchaseId, businessId, invoiceNumber: input.invoiceNumber.trim(), ...(input.supplierId ? { supplierId: input.supplierId } : {}), items: totals.items.map((item, index) => ({ ...item, productName: normalized[index].productName })), subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total, paymentMethod, amountPaid: totals.amountPaid, createdAt };
-      (savedPurchase as Purchase & { stockMovementIds: string[] }).stockMovementIds = movements.map((movement) => movement.id);
-      totals.items.forEach((item, index) => {
-        tx.update(productRefs[index], { quantity: roundMoney(Number(productSnapshots[index].data()?.quantity) + item.quantity), costPrice: item.unitCost, updatedAt: createdAt, lastStockMovementId: movements[index].id });
-        tx.set(doc(firestore, "businesses", businessId, "stockMovements", movements[index].id), stripUndefined(movements[index]));
-      });
-      // Serialize supplier-account payments against new purchase invoices.
-      if (supplierRef && supplierSnapshot?.exists()) {
-        const revision = readAccountRevision(supplierSnapshot.data()?.accountRevision);
-        tx.update(supplierRef, { accountRevision: revision + 1, lastTransactionAt: createdAt });
-      }
-      tx.set(doc(firestore, "businesses", businessId, "purchases", purchaseId), stripUndefined(savedPurchase));
+    const productsById = new Map(state.products.map((product) => [product.id, product]));
+    const normalized = input.items.map((item) => {
+      const product = productsById.get(item.productId);
+      if (!product) throw new Error(`Product not found: ${item.productName}`);
+      if (!product.isActive) throw new Error(`${product.name} is archived.`);
+      return {
+        ...item,
+        quantity: validateUnitQuantity(item.quantity, product.unit, `Purchase quantity for ${product.name}`),
+        productName: product.name,
+        unit: product.unit,
+        stockBefore: product.quantity,
+      };
     });
-    toast({ title: "Purchase recorded", description: `${savedPurchase.invoiceNumber} added to stock.` });
-    return savedPurchase;
-  }, [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.products, toast, user]);
+    const totals = calculateTotals({ items: normalized, priceField: "unitCost", discount: input.discount, taxRate: input.taxRate, amountPaid: input.amountPaid });
+    if (paymentMethod !== "credit" && totals.amountPaid !== totals.total) throw new Error("A non-credit purchase must be paid in full.");
+    if (totals.amountPaid < totals.total && !input.supplierId) throw new Error("Select a supplier for an outstanding purchase balance.");
+    if (input.supplierId && !state.suppliers.some((supplier) => supplier.id === input.supplierId)) throw new Error("The selected supplier no longer exists.");
+    const allocatedCosts = allocatePurchaseDiscount(totals.items, totals.discount);
+    const createdAt = now();
+    const movements: StockMovement[] = allocatedCosts.map((item, index) => ({
+      id: uid(), businessId, productId: item.productId, productName: normalized[index].productName,
+      type: "purchase", quantity: item.quantity, previousQuantity: normalized[index].stockBefore,
+      newQuantity: roundQuantity(normalized[index].stockBefore + item.quantity),
+      unitCost: allocatedCosts[index].effectiveUnitCost, reference: input.invoiceNumber.trim(),
+      referenceType: "purchase", referenceId: purchaseId, createdAt, createdBy: user.uid,
+    }));
+    const purchase: Purchase = {
+      id: purchaseId, businessId, invoiceNumber: input.invoiceNumber.trim(),
+      ...(input.supplierId ? { supplierId: input.supplierId } : {}),
+      items: allocatedCosts.map((item, index) => ({
+        productId: item.productId,
+        productName: normalized[index].productName,
+        quantity: item.quantity,
+        unitCost: item.unitCost,
+        total: item.total,
+        discountAllocated: item.discountAllocated,
+        effectiveUnitCost: item.effectiveUnitCost,
+      })),
+      subtotal: totals.subtotal, discount: totals.discount, tax: totals.tax, total: totals.total,
+      paymentMethod, amountPaid: totals.amountPaid,
+      stockMovementIds: movements.map((movement) => movement.id), createdAt,
+    };
+    setState((current) => {
+      const next = {
+        ...current,
+        business: { ...current.business, currencyLocked: true },
+        purchases: [purchase, ...current.purchases],
+        products: current.products.map((product) => {
+          const index = totals.items.findIndex((line) => line.productId === product.id);
+          if (index < 0) return product;
+          const item = totals.items[index];
+          return {
+            ...product,
+            quantity: movements[index].newQuantity ?? roundQuantity(product.quantity + item.quantity),
+            costPrice: calculateWeightedAverageCost({
+              currentQuantity: product.quantity,
+              currentUnitCost: product.costPrice,
+              receivedQuantity: item.quantity,
+              receivedUnitCost: allocatedCosts[index].effectiveUnitCost,
+            }),
+            lastStockMovementId: movements[index].id,
+          };
+        }),
+        movements: [...movements, ...current.movements],
+      };
+      persistLocal(next);
+      return next;
+    });
+    return purchase;
+  }, [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.products, state.suppliers, toast, user]);
 
   const recordAccountPayment = useCallback(
-    async (input: Omit<AccountPayment, "id" | "businessId" | "createdAt">) => {
+    async (input: Omit<AccountPayment, "id" | "businessId" | "createdAt" | "allocations" | "allocationMethod"> & { id?: string }) => {
       assertBusinessWriteAccess();
       const amount = validatePaymentAmount(input.amount);
       if (input.partyType !== "customer" && input.partyType !== "supplier") throw new Error("Payment party type is invalid.");
       if (!input.partyId) throw new Error("Select a customer or supplier before recording a payment.");
       const paymentMethod = validatePaymentMethod(input.paymentMethod) as AccountPayment["paymentMethod"];
-      const payment: AccountPayment = {
-        id: uid(), businessId, partyType: input.partyType, partyId: input.partyId, amount,
+      const basePayment: AccountPayment = {
+        id: input.id || uid(), businessId, partyType: input.partyType, partyId: input.partyId, amount,
         paymentMethod, createdAt: now(), ...(user?.uid ? { createdBy: user.uid } : {}),
         ...(input.reference?.trim() ? { reference: input.reference.trim() } : {}),
         ...(input.note?.trim() ? { note: input.note.trim() } : {}),
       };
       const firestore = db;
+      let savedPayment: AccountPayment;
       if (firebaseMode && firestore) {
-        const partyCollection = input.partyType === "customer" ? "customers" : "suppliers";
-        const transactionCollection = input.partyType === "customer" ? "sales" : "purchases";
-        const partyField = input.partyType === "customer" ? "customerId" : "supplierId";
-        const partyRef = doc(firestore, "businesses", businessId, partyCollection, input.partyId);
-        const partyBefore = await getDoc(partyRef);
-        if (!partyBefore.exists()) throw new Error(`The selected ${input.partyType} no longer exists.`);
-        const revisionBefore = readAccountRevision(partyBefore.data().accountRevision);
-        const transactionsQuery = query(collection(firestore, "businesses", businessId, transactionCollection), where(partyField, "==", input.partyId));
-        const paymentQuery = query(collection(firestore, "businesses", businessId, "payments"), where("partyId", "==", input.partyId));
-        const [transactionSnapshot, paymentSnapshot] = await Promise.all([getDocs(transactionsQuery), getDocs(paymentQuery)]);
-        const outstanding = calculateOutstandingBalance(transactionSnapshot.docs.map((item) => item.data()), paymentSnapshot.docs.map((item) => item.data()), input.partyType);
-        if (amount > outstanding) throw new Error(`Payment exceeds the outstanding balance of ${outstanding.toFixed(2)}.`);
-        await runTransaction(firestore, async (tx) => {
-          const partySnapshot = await tx.get(partyRef);
-          if (!partySnapshot.exists()) throw new Error(`The selected ${input.partyType} no longer exists.`);
-          const revisionNow = readAccountRevision(partySnapshot.data().accountRevision);
-          if (revisionNow !== revisionBefore) {
-            throw new Error("This account balance changed while the payment was being recorded. Refresh the account and try again.");
-          }
-          // All invoice/purchase/payment paths update accountRevision in the same
-          // transaction as their ledger write. This makes the preflight query
-          // stale-safe for normal concurrent use while keeping Spark compatibility.
-          tx.update(partyRef, { accountRevision: revisionNow + 1, lastPaymentAt: payment.createdAt });
-          tx.set(doc(firestore, "businesses", businessId, "payments", payment.id), stripUndefined(payment));
+        savedPayment = await callTrustedTransaction<AccountPayment>("recordAccountPayment", {
+          ...stripUndefined(basePayment),
+          expectedCurrency: state.business.currency,
         });
       } else {
         const transactions = input.partyType === "customer" ? state.sales : state.purchases;
-        const billed = transactions.filter((item) => (input.partyType === "customer" ? (item as Sale).customerId : (item as Purchase).supplierId) === input.partyId).reduce((sum, item) => sum + item.total, 0);
-        const upfront = transactions.filter((item) => (input.partyType === "customer" ? (item as Sale).customerId : (item as Purchase).supplierId) === input.partyId).reduce((sum, item) => sum + Number(item.amountPaid ?? 0), 0);
-        const alreadyPaid = state.payments.filter((item) => item.partyType === input.partyType && item.partyId === input.partyId).reduce((sum, item) => sum + item.amount, 0);
-        if (amount > Math.max(0, billed - upfront - alreadyPaid)) throw new Error("Payment exceeds the outstanding balance.");
-        setState((current) => { const next = { ...current, payments: [payment, ...current.payments] }; persistLocal(next); return next; });
+        const allocations = allocateAccountPayment(transactions, state.payments, input.partyType, input.partyId, amount, state.creditNotes);
+        savedPayment = { ...basePayment, allocations, allocationMethod: "oldest-first" };
+        setState((current) => { const next = { ...current, payments: [savedPayment, ...current.payments] }; persistLocal(next); return next; });
       }
-      toast({ title: "Payment recorded", description: `${CURRENCY_SYMBOLS[state.business.currency]}${payment.amount.toFixed(2)} received/paid.` });
+      toast({ title: "Payment recorded", description: `${CURRENCY_SYMBOLS[state.business.currency]}${savedPayment.amount.toFixed(2)} allocated across ${savedPayment.allocations?.length ?? 0} invoice(s), oldest first.` });
+      return savedPayment;
     },
     [assertBusinessWriteAccess, businessId, firebaseMode, persistLocal, state.business.currency, state.payments, state.purchases, state.sales, toast, user?.uid],
   );
@@ -781,14 +875,11 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   const updateBusiness = useCallback(
     async (
       patch: Partial<
-        Pick<
-          Business,
-          "name" | "phone" | "email" | "address" | "taxNumber" | "logoUrl" | "currency"
-        >
+        Pick<Business, "name" | "phone" | "email" | "address" | "taxNumber" | "logoUrl">
       >,
     ) => {
-      // Business identity/contact settings remain manageable after trial expiry.
-      // Operational collections and budget changes remain subscription-gated.
+      // Currency is deliberately handled by setCurrency so it cannot bypass
+      // the historical-transaction lock from the profile-save path.
       if (firebaseMode && db)
         await setDoc(doc(db, "businesses", businessId), stripUndefined(patch), { merge: true });
       else
@@ -804,20 +895,62 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
 
   const setCurrency = useCallback(
     async (currency: Currency) => {
-      if (firebaseMode && db)
-        await setDoc(
-          doc(db, "businesses", businessId),
-          { currency },
-          { merge: true },
-        );
-      else
+      if (currency === state.business.currency) return;
+      const hasLocalFinancialActivity = state.products.length > 0
+        || state.sales.length > 0
+        || state.purchases.length > 0
+        || state.payments.length > 0
+        || state.customers.some((customer) => Number(customer.balance) > 0)
+        || state.suppliers.some((supplier) => Number(supplier.balance) > 0);
+      if (!firebaseMode || !db) {
+        if (hasLocalFinancialActivity) {
+          throw new Error("Workspace currency is locked because priced products, budgets or financial records already exist. Historical amounts cannot be relabelled safely.");
+        }
         setState((s) => {
           const next = { ...s, business: { ...s.business, currency } };
           persistLocal(next);
           return next;
         });
+        return;
+      }
+
+      const firestore = db;
+      const businessRef = doc(firestore, "businesses", businessId);
+      const financialCollections = ["products", "sales", "purchases", "payments", "expenses"];
+      const businessSnapshotBeforeCheck = await getDoc(businessRef);
+      const snapshots = await Promise.all(financialCollections.map((name) =>
+        getDocs(query(collection(firestore, "businesses", businessId, name), limit(1))),
+      ));
+      const hasSavedBudget = Number(businessSnapshotBeforeCheck.data()?.monthlyBudget ?? 0) > 0;
+      const hasHistoricalActivity = snapshots.some((snapshot) => !snapshot.empty);
+
+      if (hasSavedBudget || hasHistoricalActivity || hasLocalFinancialActivity) {
+        // Migrate older workspaces to the permanent lock before returning the
+        // validation error. The rules allow setting this flag, never clearing it.
+        await runTransaction(firestore, async (transaction) => {
+          const businessSnapshot = await transaction.get(businessRef);
+          if (!businessSnapshot.exists()) throw new Error("Business workspace could not be found.");
+          if (businessSnapshot.data().currencyLocked !== true) {
+            transaction.update(businessRef, { currencyLocked: true });
+          }
+        });
+        throw new Error("Workspace currency is locked because priced products, budgets or financial records already exist. Historical amounts cannot be relabelled safely.");
+      }
+
+      // This transaction shares a write-conflict point with sale, purchase and
+      // payment creation. If the first financial transaction wins the race,
+      // currency changes are rejected; if this update wins, the later record
+      // is created in the new workspace currency.
+      await runTransaction(firestore, async (transaction) => {
+        const businessSnapshot = await transaction.get(businessRef);
+        if (!businessSnapshot.exists()) throw new Error("Business workspace could not be found.");
+        if (businessSnapshot.data().currencyLocked === true) {
+          throw new Error("Workspace currency is locked because priced products, budgets or financial records already exist. Historical amounts cannot be relabelled safely.");
+        }
+        transaction.update(businessRef, { currency });
+      });
     },
-    [businessId, firebaseMode, persistLocal],
+    [businessId, firebaseMode, persistLocal, state.business.currency, state.customers, state.products.length, state.payments.length, state.purchases.length, state.sales.length, state.suppliers],
   );
 
   const value = useMemo<InventoryContextValue>(

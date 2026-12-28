@@ -6,6 +6,7 @@ import {
   validatePaymentAmount,
   validatePaymentMethod,
   calculateStockDelta,
+  assertUniqueProductIds,
 } from "../src/lib/financial-integrity.mjs";
 
 test("sale totals are recomputed from unit prices and quantities", () => {
@@ -24,6 +25,35 @@ test("sale totals are recomputed from unit prices and quantities", () => {
   assert.equal(totals.tax, 57.76);
   assert.equal(totals.total, 418.76);
   assert.equal(totals.balance, 0);
+});
+
+test("fractional-unit sales preserve sub-cent unit prices and round invoice totals to cents", () => {
+  const totals = calculateTotals({
+    items: [{ productId: "p1", quantity: 1_000, unitPrice: 0.005 }],
+    priceField: "unitPrice",
+    discount: 0,
+    taxRate: 0,
+  });
+  assert.equal(totals.items[0].unitPrice, 0.005);
+  assert.equal(totals.items[0].total, 5);
+  assert.equal(totals.total, 5);
+});
+
+test("purchase unit costs retain four-decimal precision while invoice totals stay currency-rounded", () => {
+  const totals = calculateTotals({
+    items: [{ productId: "p1", quantity: 2.5, unitCost: 0.1234 }],
+    priceField: "unitCost",
+    discount: 0,
+    taxRate: 0,
+  });
+  assert.equal(totals.items[0].unitCost, 0.1234);
+  assert.equal(totals.items[0].total, 0.31);
+  assert.equal(totals.subtotal, 0.31);
+});
+
+test("duplicate products are rejected before a transaction can create competing stock movements", () => {
+  assert.equal(assertUniqueProductIds([{ productId: "p1" }, { productId: "p2" }], "purchase"), true);
+  assert.throws(() => assertUniqueProductIds([{ productId: "p1" }, { productId: "p1" }], "purchase"), /Each product may appear only once/);
 });
 
 test("purchase totals support fractional quantities and a discount", () => {

@@ -5,6 +5,7 @@ import { z } from 'genkit';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getFirebaseAdminApp } from '@/lib/firebase-admin';
+import { enforceAiRateLimit } from '@/lib/ai-security';
 
 const MessageSchema = z.object({
   role: z.enum(['user', 'assistant']),
@@ -75,11 +76,12 @@ export async function askFinancialAdvisor(
   const app = getFirebaseAdminApp('financial-advisor-admin');
   let uid: string;
   try {
-    uid = (await getAuth(app).verifyIdToken(parsed.data.idToken)).uid;
+    uid = (await getAuth(app).verifyIdToken(parsed.data.idToken, true)).uid;
   } catch {
     throw new Error('Your session needs refreshing. Please sign in again.');
   }
   if (uid !== parsed.data.businessId) throw new Error("You don't have access to this business data.");
+  await enforceAiRateLimit(uid, 'advisor', 10);
 
   const businessRef = getFirestore(app).doc(`businesses/${uid}`);
   const business = await businessRef.get();

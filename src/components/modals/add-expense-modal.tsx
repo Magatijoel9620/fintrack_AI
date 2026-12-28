@@ -42,6 +42,7 @@ const expenseSchema = z.object({
   merchant: z.string().min(1, "Merchant is required."),
   category: z.string().min(1, "Category is required."),
   date: z.date({ required_error: "A date is required." }),
+  paymentMethod: z.enum(["cash", "mpesa", "card", "credit", "other"]).default("cash"),
 });
 
 const categories = [
@@ -63,16 +64,17 @@ export function AddExpenseModal() {
     resolver: zodResolver(expenseSchema),
   });
 
-  const isEditing = !!expenseToEdit;
+  const isEditing = Boolean(expenseToEdit?.id);
   const currencySymbol = CURRENCY_SYMBOLS[currency];
 
   useEffect(() => {
-    if (isEditing) {
+    if (expenseToEdit) {
         form.reset({
             amount: expenseToEdit.amount,
             merchant: expenseToEdit.merchant,
             category: categories.includes(expenseToEdit.category) ? expenseToEdit.category : "Other",
             date: new Date(expenseToEdit.date),
+            paymentMethod: expenseToEdit.paymentMethod ?? "cash",
         });
     } else {
         form.reset({
@@ -80,14 +82,15 @@ export function AddExpenseModal() {
             merchant: "",
             category: "",
             date: new Date(),
+            paymentMethod: "cash",
         });
     }
-  }, [expenseToEdit, form, isEditing]);
+  }, [expenseToEdit, form]);
 
   const onSubmit = async (values: z.infer<typeof expenseSchema>) => {
     const expenseData = { ...values, date: format(values.date, "yyyy-MM-dd") };
     try {
-      if (isEditing && expenseToEdit) await updateExpense({ ...expenseData, id: expenseToEdit.id });
+      if (expenseToEdit?.id) await updateExpense({ ...expenseData, id: expenseToEdit.id });
       else await addExpense(expenseData);
       form.reset();
       setExpenseToEdit(null);
@@ -109,9 +112,9 @@ export function AddExpenseModal() {
     <Dialog open={openAddExpense} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-[425px]">
         <DialogHeader>
-          <DialogTitle>{isEditing ? 'Edit Expense' : 'Add New Expense'}</DialogTitle>
+          <DialogTitle>{isEditing ? 'Edit Expense' : expenseToEdit ? 'Review Scanned Expense' : 'Add New Expense'}</DialogTitle>
           <DialogDescription>
-            {isEditing ? 'Update the details of your transaction below.' : 'Enter the details of your transaction below.'}
+            {isEditing ? 'Update the details of your transaction below.' : expenseToEdit ? 'Check the extracted details before saving this expense.' : 'Enter the details of your transaction below.'}
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -163,6 +166,26 @@ export function AddExpenseModal() {
                           {cat}
                         </SelectItem>
                       ))}
+                    </SelectContent>
+                  </Select>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name="paymentMethod"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>Paid from</FormLabel>
+                  <Select onValueChange={field.onChange} value={field.value}>
+                    <FormControl><SelectTrigger><SelectValue placeholder="Select payment method" /></SelectTrigger></FormControl>
+                    <SelectContent>
+                      <SelectItem value="cash">Cash</SelectItem>
+                      <SelectItem value="mpesa">M-Pesa</SelectItem>
+                      <SelectItem value="card">Bank / card</SelectItem>
+                      <SelectItem value="other">Other account</SelectItem>
+                      <SelectItem value="credit">Unpaid / on credit</SelectItem>
                     </SelectContent>
                   </Select>
                   <FormMessage />

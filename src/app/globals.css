@@ -73,8 +73,9 @@
     --sidebar-ring: 222 55% 65%;
   }
   * { @apply border-border; }
-  body { @apply bg-background text-foreground; font-feature-settings: "ss01" on, "cv11" on; }
-  html { scroll-behavior: smooth; }
+  body { @apply bg-background text-foreground; font-size: 16px; line-height: 1.5; font-feature-settings: "ss01" on, "cv11" on; }
+  html { scroll-behavior: smooth; font-size: 16px; }
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
   h1, h2, h3 { letter-spacing: -0.035em; font-family: var(--font-manrope), sans-serif; }
   h1 + p, h2 + p, h3 + p { animation: finai-subtitle-in 480ms 50ms both; }
 }
@@ -96,14 +97,14 @@
 @media (max-width: 767px) {
   .finai-bottom-nav {
     position: fixed; z-index: 45; left: 14px; right: 14px; bottom: calc(10px + env(safe-area-inset-bottom));
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
     padding: 7px; border: 1px solid hsl(var(--border) / .9); border-radius: 999px;
     background: hsl(var(--card) / .88); box-shadow: 0 12px 40px hsl(225 35% 8% / .18), inset 0 1px 0 hsl(var(--foreground) / .04);
     backdrop-filter: blur(22px) saturate(145%); -webkit-backdrop-filter: blur(22px) saturate(145%);
   }
   .finai-bottom-nav button {
-    display: flex; min-width: 0; min-height: 48px; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-    padding: 4px 1px; border-radius: 999px; color: hsl(var(--muted-foreground)); font-size: 10px; font-weight: 650;
+    display: flex; min-width: 0; min-height: 52px; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    padding: 4px 1px; border-radius: 999px; color: hsl(var(--muted-foreground)); font-size: 12px; font-weight: 650;
     -webkit-tap-highlight-color: transparent; transition: color 180ms ease, background 180ms ease, transform 180ms ease;
   }
   .finai-bottom-nav button:active { transform: scale(.94); }
@@ -130,4 +131,28 @@
     transition-duration: 0.01ms !important;
   }
   .finai-card-surface:hover { transform: none !important; }
+}
+
+
+/* Keyboard and accessibility affordances shared by every workspace screen. */
+.finai-skip-link {
+  position: fixed;
+  z-index: 100;
+  top: 0.75rem;
+  left: 0.75rem;
+  transform: translateY(-160%);
+  border-radius: 0.75rem;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  padding: 0.75rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 650;
+  box-shadow: 0 8px 24px hsl(var(--foreground) / .18);
+}
+.finai-skip-link:focus { transform: translateY(0); }
+:where(button, a, input, select, textarea, [role="tab"], [role="option"]) { touch-action: manipulation; }
+@media (max-width: 767px) {
+  .finai-main-content { overscroll-behavior-y: contain; }
+  .finai-main-content table { min-width: 36rem; }
+  .finai-main-content [data-mobile-card-list] table { min-width: 0; }
 }

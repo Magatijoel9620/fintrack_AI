@@ -2,15 +2,15 @@
 import { useState } from "react";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Button } from "@/components/ui/button";
-import { Plus, Mic, Sun, Moon, Search, ChevronDown, LogOut, UserRound, Settings, Building2 } from "lucide-react";
+import { Plus, Mic, Sun, Moon, Search, ChevronDown, LogOut, UserRound, Settings, Building2, Bell } from "lucide-react";
 import { useAuth } from "@/context/auth-context";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { useTheme } from "next-themes";
 import { useVoiceRecognition } from "@/hooks/use-voice-recognition";
 import { useToast } from "@/hooks/use-toast";
 
-type View = "dashboard" | "products" | "stock" | "sales" | "purchases" | "reports" | "contacts" | "accounting" | "ai" | "settings" | "subscriptions" | "business-admin" | "profile";
-export default function AppHeader({ title, onNavigate, onOpenCommandPalette }: { title: string; onNavigate: (view: View) => void; onOpenCommandPalette: () => void }) {
+type View = "dashboard" | "products" | "stock" | "sales" | "purchases" | "reports" | "contacts" | "accounting" | "ai" | "settings" | "subscriptions" | "business-admin" | "profile" | "notifications";
+export default function AppHeader({ title, onNavigate, onOpenCommandPalette, unreadNotificationCount = 0 }: { title: string; onNavigate: (view: View) => void; onOpenCommandPalette: () => void; unreadNotificationCount?: number }) {
   const { theme, setTheme, resolvedTheme } = useTheme();
   const { user, logout } = useAuth();
   const [profileOpen, setProfileOpen] = useState(false);
@@ -36,6 +36,10 @@ export default function AppHeader({ title, onNavigate, onOpenCommandPalette }: {
     </div>
     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
       <Button type="button" variant="outline" size="sm" onClick={onOpenCommandPalette} className="h-9 gap-2 rounded-xl px-2.5 sm:px-3" aria-label="Open global search and command palette"><Search className="h-4 w-4"/><span className="hidden sm:inline">Search</span><kbd className="hidden rounded border bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground md:inline">Ctrl / ⌘ K</kbd></Button>
+      <Button type="button" variant="ghost" size="icon" onClick={() => onNavigate("notifications")} className="relative h-11 w-11 rounded-xl" aria-label={unreadNotificationCount ? `Notifications, ${unreadNotificationCount} unread` : "Notifications"} title="Notifications">
+        <Bell className="h-4 w-4" />
+        {unreadNotificationCount > 0 && <span aria-hidden="true" className="absolute right-0.5 top-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[9px] font-bold leading-none text-destructive-foreground">{unreadNotificationCount > 9 ? "9+" : unreadNotificationCount}</span>}
+      </Button>
       <Button size="sm" className="h-9 rounded-xl px-2.5 sm:px-3" onClick={()=>onNavigate("products")} aria-label="Add product" title="Add product"><Plus className="h-4 w-4 sm:mr-1"/><span className="hidden sm:inline">Product</span></Button>
       <Button variant="ghost" size="icon" onClick={mic} aria-label={isListening ? "Stop voice search" : "Start voice search"} title={isListening ? "Stop voice search" : "Voice search"} className={`h-9 w-9 rounded-xl ${isListening ? "bg-destructive text-destructive-foreground" : ""}`}><Mic className="h-4 w-4"/></Button>
       <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label={`Switch to ${isDark ? "light" : "dark"} mode`} title={`Switch to ${isDark ? "light" : "dark"} mode`} className="h-9 w-9 rounded-xl">{isDark?<Sun className="h-4 w-4"/>:<Moon className="h-4 w-4"/>}</Button>

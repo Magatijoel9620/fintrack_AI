@@ -58,7 +58,11 @@ export function calculateTotals({ items, priceField, discount = 0, taxRate = 0, 
     if (!item || typeof item !== "object") fail(`Item ${index + 1} is invalid.`);
     const productId = assertId(item.productId, `Item ${index + 1} product`);
     const quantity = finiteNumber(item.quantity, `Item ${index + 1} quantity`, Number.MIN_VALUE, MAX_QUANTITY);
-    const unitValue = roundMoney(finiteNumber(item[priceField], `Item ${index + 1} ${priceField}`));
+    const rawUnitValue = finiteNumber(item[priceField], `Item ${index + 1} ${priceField}`);
+    // Per-unit prices/costs may need sub-cent precision for fractional stock
+    // units (for example, price per gram or millilitre). Invoice line totals
+    // remain rounded to the workspace currency's minor unit.
+    const unitValue = Math.round((rawUnitValue + Number.EPSILON) * 10_000) / 10_000;
     const total = roundMoney(quantity * unitValue);
     return { productId, quantity, [priceField]: unitValue, total };
   });
@@ -85,6 +89,16 @@ export function calculateTotals({ items, priceField, discount = 0, taxRate = 0, 
   };
 }
 
+
+export function assertUniqueProductIds(items, transactionLabel = "transaction") {
+  if (!Array.isArray(items) || items.length === 0) fail("A transaction must contain at least one item.");
+  const productIds = items.map((item, index) => assertId(item?.productId, `Item ${index + 1} product`));
+  if (new Set(productIds).size !== productIds.length) {
+    fail(`Each product may appear only once in a ${transactionLabel}. Combine quantities before saving.`);
+  }
+  return true;
+}
+
 export function calculateOutstandingBalance(transactionRecords, paymentRecords, partyType) {
   if (!Array.isArray(transactionRecords) || !Array.isArray(paymentRecords)) fail("Account history is invalid.");
   if (partyType !== "customer" && partyType !== "supplier") fail("Account party type is invalid.");
@@ -102,11 +116,16 @@ export function validatePaymentAmount(amount) {
   return rounded;
 }
 
-export function calculateStockDelta(type, quantity) {
+export function calculateStockDelta(type, quantity, adjustmentDirection = "decrease") {
   const amount = finiteNumber(quantity, "Stock movement quantity", Number.MIN_VALUE, MAX_QUANTITY);
   const positiveTypes = new Set(["stock-in", "purchase", "return", "opening"]);
   const negativeTypes = new Set(["stock-out", "damage"]);
-  if (type === "adjustment") return -amount;
+  if (type === "adjustment") {
+    if (adjustmentDirection !== "increase" && adjustmentDirection !== "decrease") {
+      fail("Adjustment direction must be increase or decrease.");
+    }
+    return adjustmentDirection === "increase" ? amount : -amount;
+  }
   if (!positiveTypes.has(type) && !negativeTypes.has(type)) fail("Stock movement type is invalid.");
   return positiveTypes.has(type) ? amount : -amount;
 }

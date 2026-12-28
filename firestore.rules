@@ -40,6 +40,15 @@ service cloud.firestore {
       return value is number && value >= 0 && value <= 1000000000000;
     }
 
+    function validQuantity(value) {
+      return value is number && value >= 0 && value <= 1000000000
+        && (value * 1000) % 1 == 0;
+    }
+
+    function validUnitPrice(value) {
+      return validMoney(value) && (value * 10000) % 1 == 0;
+    }
+
     function validText(value, maxLength) {
       return value is string && value.size() > 0 && value.size() <= maxLength;
     }
@@ -51,6 +60,55 @@ service cloud.firestore {
         && (!('balance' in data) || validMoney(data.balance));
     }
 
+    function stockMovementMatches(businessId, productId, movementId, previousQuantity, newQuantity, expectedType) {
+      let movementPath = /databases/$(database)/documents/businesses/$(businessId)/stockMovements/$(movementId);
+      return movementId is string
+        && !exists(movementPath)
+        && existsAfter(movementPath)
+        && getAfter(movementPath).data.id == movementId
+        && getAfter(movementPath).data.businessId == businessId
+        && getAfter(movementPath).data.productId == productId
+        && getAfter(movementPath).data.previousQuantity == previousQuantity
+        && getAfter(movementPath).data.newQuantity == newQuantity
+        && math.abs(getAfter(movementPath).data.quantity - (newQuantity - previousQuantity)) <= 0.0005
+        && (expectedType == '' || getAfter(movementPath).data.type == expectedType);
+    }
+
+    function productStockTransitionIsValid(businessId, productId) {
+      let quantityChanged = request.resource.data.diff(resource.data).affectedKeys().hasAny(['quantity']);
+      let movementChanged = request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastStockMovementId']);
+      return quantityChanged
+        ? movementChanged
+          && stockMovementMatches(
+            businessId,
+            productId,
+            request.resource.data.lastStockMovementId,
+            resource.data.quantity,
+            request.resource.data.quantity,
+            ''
+          )
+        : !movementChanged;
+    }
+
+    // Average cost may only be recalculated as part of a purchase receipt
+    // that increases the product balance and appends its matching movement.
+    // Ordinary product edits cannot change costPrice after stock history exists.
+    function productCostTransitionIsValid(businessId, productId) {
+      let costChanged = request.resource.data.diff(resource.data).affectedKeys().hasAny(['costPrice']);
+      return !costChanged || (
+        request.resource.data.diff(resource.data).affectedKeys().hasAny(['quantity'])
+        && request.resource.data.quantity > resource.data.quantity
+        && stockMovementMatches(
+          businessId,
+          productId,
+          request.resource.data.lastStockMovementId,
+          resource.data.quantity,
+          request.resource.data.quantity,
+          'purchase'
+        )
+      );
+    }
+
     function validProduct(data, businessId, id) {
       return data.id == id
         && data.businessId == businessId
@@ -58,10 +116,12 @@ service cloud.firestore {
         && validText(data.sku, 80)
         && validText(data.category, 80)
         && data.unit in ['pcs', 'kg', 'g', 'litres', 'boxes', 'cartons', 'dozens', 'metres']
-        && validMoney(data.costPrice)
-        && validMoney(data.sellingPrice)
-        && validMoney(data.quantity)
-        && validMoney(data.reorderLevel)
+        && validUnitPrice(data.costPrice)
+        && validUnitPrice(data.sellingPrice)
+        && validQuantity(data.quantity)
+        && validQuantity(data.reorderLevel)
+        && (data.unit in ['kg', 'g', 'litres', 'metres'] || data.quantity % 1 == 0)
+        && (data.unit in ['kg', 'g', 'litres', 'metres'] || data.reorderLevel % 1 == 0)
         && data.isActive is bool
         && data.createdAt is string
         && data.updatedAt is string;
@@ -77,7 +137,15 @@ service cloud.firestore {
         && data.quantity != 0
         && data.quantity >= -1000000000
         && data.quantity <= 1000000000
+        && (data.quantity * 1000) % 1 == 0
+        && validQuantity(data.previousQuantity)
+        && validQuantity(data.newQuantity)
+        && math.abs(data.quantity - (data.newQuantity - data.previousQuantity)) <= 0.0005
         && data.createdAt is string
+        && validUnitPrice(data.unitCost)
+        && (!('reference' in data) || (data.reference is string && data.reference.size() <= 160))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 300))
+        && (data.type in ['adjustment', 'damage'] ? validText(data.note, 300) : true)
         && (
           (data.type in ['opening', 'purchase', 'stock-in', 'return'] && data.quantity > 0)
           || (data.type in ['sale', 'stock-out', 'damage'] && data.quantity < 0)
@@ -97,12 +165,20 @@ service cloud.firestore {
         && data.discount <= data.subtotal
         && validMoney(data.tax)
         && validMoney(data.total)
+        && data.total >= data.subtotal - data.discount + data.tax - 0.01
+        && data.total <= data.subtotal - data.discount + data.tax + 0.01
+        && data.tax <= data.subtotal - data.discount
         && validMoney(data.amountPaid)
         && data.amountPaid <= data.total
         && data.paymentMethod in ['cash', 'mpesa', 'card', 'credit', 'other']
+        && (data.paymentMethod == 'credit'
+          ? validText(data.customerId, 128)
+            && exists(/databases/$(database)/documents/businesses/$(businessId)/customers/$(data.customerId))
+          : data.amountPaid == data.total)
         && data.createdAt is string
         && data.stockMovementIds is list
         && data.stockMovementIds.size() == data.items.size()
+        && data.stockMovementIds.toSet().size() == data.stockMovementIds.size()
         && data.stockMovementIds.size() <= 100;
     }
 
@@ -118,12 +194,20 @@ service cloud.firestore {
         && data.discount <= data.subtotal
         && validMoney(data.tax)
         && validMoney(data.total)
+        && data.total >= data.subtotal - data.discount + data.tax - 0.01
+        && data.total <= data.subtotal - data.discount + data.tax + 0.01
+        && data.tax <= data.subtotal - data.discount
         && validMoney(data.amountPaid)
         && data.amountPaid <= data.total
         && data.paymentMethod in ['cash', 'mpesa', 'card', 'credit', 'other']
+        && (data.paymentMethod == 'credit'
+          ? validText(data.supplierId, 128)
+            && exists(/databases/$(database)/documents/businesses/$(businessId)/suppliers/$(data.supplierId))
+          : data.amountPaid == data.total)
         && data.createdAt is string
         && data.stockMovementIds is list
         && data.stockMovementIds.size() == data.items.size()
+        && data.stockMovementIds.toSet().size() == data.stockMovementIds.size()
         && data.stockMovementIds.size() <= 100;
     }
 
@@ -161,12 +245,20 @@ service cloud.firestore {
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.get('subscription', null) == resource.data.get('subscription', null)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'name', 'phone', 'email', 'address', 'taxNumber', 'logoUrl', 'currency', 'monthlyBudget'
+          'name', 'phone', 'email', 'address', 'taxNumber', 'logoUrl', 'currency', 'currencyLocked', 'monthlyBudget'
         ])
         // Keep account identity/settings editable after expiry, but monthly
         // budget remains an operational business write and is gated.
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['monthlyBudget'])
           || subscriptionAllowsWrites(businessId))
+        // Currency may change only before the first financial record. The lock
+        // is a one-way transition and cannot be combined with a currency edit.
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['currency'])
+          || resource.data.get('currencyLocked', false) != true)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['currencyLocked'])
+          || (request.resource.data.currencyLocked == true
+            && resource.data.get('currencyLocked', false) != true
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currency'])))
         && validText(request.resource.data.name, 120)
         && request.resource.data.currency in ['KES', 'USD', 'EUR', 'GBP', 'JPY']
         && (!('monthlyBudget' in request.resource.data) || validMoney(request.resource.data.monthlyBudget));
@@ -174,23 +266,14 @@ service cloud.firestore {
 
       match /products/{id} {
         allow read: if businessOwner(businessId);
-        // Client workflows use Firestore batches/transactions to update stock
-        // and append their movement entries atomically. The owner may only
-        // mutate their own validated product records while entitled to write.
-        allow create: if businessCanWrite(businessId)
-          && validProduct(request.resource.data, businessId, id);
-        allow update: if businessCanWrite(businessId)
-          && validProduct(request.resource.data, businessId, id)
-          && request.resource.data.id == resource.data.id
-          && request.resource.data.businessId == resource.data.businessId
-          && request.resource.data.createdAt == resource.data.createdAt;
-        // Historical products are archived by the client. A never-stocked
-        // empty product can be removed; records with a movement trail cannot.
-        allow delete: if businessCanWrite(businessId)
-          && resource.data.quantity == 0
-          && !('lastStockMovementId' in resource.data);
+        // Inventory mutations are exclusively performed by authenticated
+        // Cloud Functions using the Admin SDK and a transaction.
+        allow create, update, delete: if false;
       }
-
+      match /productIndex/{id} {
+        // Deterministic SKU and barcode locks are backend-only documents.
+        allow read, write: if false;
+      }
       match /categories/{id} {
         allow read: if businessOwner(businessId);
         allow create: if businessCanWrite(businessId)
@@ -222,59 +305,85 @@ service cloud.firestore {
 
       match /sales/{id} {
         allow read: if businessOwner(businessId);
-        allow create: if businessCanWrite(businessId) && validSale(request.resource.data, businessId, id);
-        allow update, delete: if false;
+        // Sales, stock changes and invoice indexing are one trusted operation.
+        allow create, update, delete: if false;
       }
-
       match /purchases/{id} {
         allow read: if businessOwner(businessId);
-        allow create: if businessCanWrite(businessId) && validPurchase(request.resource.data, businessId, id);
-        allow update, delete: if false;
+        // Purchases, weighted-average cost and stock history are server-owned.
+        allow create, update, delete: if false;
       }
-
       match /payments/{id} {
         allow read: if businessOwner(businessId);
-        allow create: if businessCanWrite(businessId)
-          && request.resource.data.id == id
-          && request.resource.data.businessId == businessId
-          && request.resource.data.partyType in ['customer', 'supplier']
-          && validText(request.resource.data.partyId, 128)
-          && request.resource.data.amount is number
-          && request.resource.data.amount > 0
-          && request.resource.data.amount <= 1000000000000
-          && request.resource.data.paymentMethod in ['cash', 'mpesa', 'card', 'credit', 'other']
-          && request.resource.data.createdAt is string;
-        allow update, delete: if false;
+        // Account payments are validated against balances inside a trusted
+        // transaction. Clients may never create or edit payment records.
+        allow create, update, delete: if false;
       }
-
       match /stockMovements/{id} {
         allow read: if businessOwner(businessId);
-        allow create: if businessCanWrite(businessId)
-          && validMovementPayload(request.resource.data, businessId, id);
-        allow update, delete: if false;
+        // Append-only movement records are written atomically with the product
+        // balance by the trusted transaction service.
+        allow create, update, delete: if false;
       }
-
       match /expenses/{id} {
         allow read: if businessOwner(businessId);
-        allow create: if businessCanWrite(businessId)
-          && request.resource.data.id == id
-          && (!('businessId' in request.resource.data) || request.resource.data.businessId == businessId)
-          && request.resource.data.amount is number
-          && request.resource.data.amount > 0
-          && request.resource.data.amount <= 1000000000000
-          && validText(request.resource.data.merchant, 160)
-          && validText(request.resource.data.category, 80)
-          && request.resource.data.date is string;
-        allow update: if businessCanWrite(businessId)
-          && request.resource.data.id == resource.data.id
-          && (!('businessId' in request.resource.data) || request.resource.data.businessId == businessId)
-          && request.resource.data.amount is number
-          && request.resource.data.amount > 0
-          && request.resource.data.amount <= 1000000000000
-          && validText(request.resource.data.merchant, 160)
-          && validText(request.resource.data.category, 80)
-          && request.resource.data.date is string;
-        allow delete: if businessCanWrite(businessId);
+        // Expense create/update/void operations must be atomic with the
+        // cashbook entry and append-only audit event in trusted Functions.
+        allow create, update, delete: if false;
+      }
+
+      match /financialAccounts/{accountId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+        match /entries/{entryId} {
+          allow read: if businessOwner(businessId);
+          allow create, update, delete: if false;
+        }
+      }
+      match /cashSessions/{sessionId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /statementImports/{importId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /bankStatementLines/{lineId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /salesReturns/{returnId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /purchaseReturns/{returnId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /creditNotes/{creditNoteId} {
+        allow read: if businessOwner(businessId);
+        allow create, update, delete: if false;
+      }
+      match /auditEvents/{eventId} {
+        allow read: if businessOwner(businessId);
+        // Audit events are immutable and can only be appended by Admin SDK.
+        allow create, update, delete: if false;
+      }
+
+      match /notifications/{notificationId} {
+        allow read: if businessOwner(businessId);
+        // Only trusted Cloud Functions may create notification content. The
+        // owner may only mark an existing notification as read/unread; all
+        // message, severity, target and source fields remain immutable.
+        allow create, delete: if false;
+        allow update: if businessOwner(businessId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt'])
+          && request.resource.data.isRead is bool
+          && (request.resource.data.isRead == false || request.resource.data.readAt is timestamp);
+      }
+      match /alertStates/{stateId} {
+        // Alert suppression and transition state is backend-only.
+        allow read, write: if false;
       }
 
       // Subscription payment requests must remain available even after a

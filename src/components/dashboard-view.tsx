@@ -34,6 +34,7 @@ export default function DashboardView() {
     return expenses.filter((expense) => {
       const expenseDate = new Date(expense.date);
       return (
+        expense.voided !== true &&
         expenseDate.getMonth() === currentMonth &&
         expenseDate.getFullYear() === currentYear
       );

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useContext, useState, useMemo } from "react";
+import React, { useContext, useState, useMemo, useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
@@ -46,6 +46,10 @@ export default function BudgetView() {
     },
   });
 
+  useEffect(() => {
+    form.reset({ budget });
+  }, [budget, form]);
+
   const onSubmit = async (values: z.infer<typeof budgetSchema>) => {
     try { await setBudget(values.budget);
     toast({
@@ -60,13 +64,17 @@ export default function BudgetView() {
     const currentYear = new Date().getFullYear();
     return expenses
       .filter((expense) => {
-        const expenseDate = new Date(expense.date);
-        return (
-          expenseDate.getMonth() === currentMonth &&
-          expenseDate.getFullYear() === currentYear
-        );
+        if (expense.voided === true || !expense.date) return false;
+        // Expense dates are business calendar dates; parse at local midday so
+        // UTC offsets cannot shift a date into the previous/next month.
+        const expenseDate = /^\d{4}-\d{2}-\d{2}$/.test(expense.date)
+          ? new Date(`${expense.date}T12:00:00`)
+          : new Date(expense.date);
+        return Number.isFinite(expenseDate.getTime())
+          && expenseDate.getMonth() === currentMonth
+          && expenseDate.getFullYear() === currentYear;
       })
-      .reduce((sum, expense) => sum + expense.amount, 0);
+      .reduce((sum, expense) => sum + Number(expense.amount || 0), 0);
   }, [expenses]);
 
   const budgetProgress = budget > 0 ? (totalSpending / budget) * 100 : 0;
@@ -115,17 +123,17 @@ export default function BudgetView() {
           <div>
             <div className="flex justify-between mb-1">
               <span className="text-base font-medium text-primary">Spent</span>
-              <span className="text-sm font-medium">
-                {currencySymbol}{totalSpending.toFixed(2)}
+              <span className="text-sm font-medium tabular-nums">
+                {currencySymbol}{totalSpending.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </div>
             <div className="flex justify-between mb-2">
               <span className="text-base font-medium">Budget</span>
-              <span className="text-sm font-medium">
-                {currencySymbol}{budget.toFixed(2)}
+              <span className="text-sm font-medium tabular-nums">
+                {currencySymbol}{budget.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </div>
-            <Progress value={budgetProgress} className="w-full" />
+            <Progress value={Math.min(100, Math.max(0, budgetProgress))} className="w-full" />
           </div>
           <div className="border-t pt-4">
             <div className="flex justify-between">
@@ -141,7 +149,7 @@ export default function BudgetView() {
                   remainingBudget >= 0 ? "" : "text-destructive"
                 }`}
               >
-                {currencySymbol}{Math.abs(remainingBudget).toFixed(2)}
+                {currencySymbol}{Math.abs(remainingBudget).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </div>
           </div>

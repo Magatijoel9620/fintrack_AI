@@ -5,6 +5,7 @@ import { z } from 'genkit';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getFirebaseAdminApp } from '@/lib/firebase-admin';
+import { enforceAiRateLimit } from '@/lib/ai-security';
 
 const AnalyzeSpendingHabitsInputSchema = z.object({ idToken: z.string().min(100).max(6000) });
 export type AnalyzeSpendingHabitsInput = z.infer<typeof AnalyzeSpendingHabitsInputSchema>;
@@ -56,10 +57,12 @@ export async function analyzeSpendingHabits(
   const app = getFirebaseAdminApp('spending-analysis-admin');
   let uid: string;
   try {
-    uid = (await getAuth(app).verifyIdToken(parsed.data.idToken)).uid;
+    uid = (await getAuth(app).verifyIdToken(parsed.data.idToken, true)).uid;
   } catch {
     throw new Error('Your session needs refreshing. Please sign in again.');
   }
+
+  await enforceAiRateLimit(uid, 'spending', 6);
 
   const businessRef = getFirestore(app).doc(`businesses/${uid}`);
   const business = await businessRef.get();

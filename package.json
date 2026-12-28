@@ -10,8 +10,8 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/financial-integrity.test.mjs tests/subscription-policy.test.mjs",
-    "test:emulator": "npx --yes firebase-tools@latest emulators:exec --only auth,firestore --project demo-finai \"node --test tests/firestore-emulator.test.mjs\""
+    "test": "node --test tests/cron-auth.test.mjs tests/notification-core.test.mjs tests/notification-delivery.test.mjs tests/notification-webhook.test.mjs tests/financial-intelligence.test.mjs tests/p4-analytics.test.mjs tests/p3-operations.test.mjs tests/trusted-transaction-core.test.mjs tests/financial-integrity.test.mjs tests/accounting.test.mjs tests/inventory-costing.test.mjs tests/subscription-policy.test.mjs tests/image-input.test.mjs tests/rate-limit-policy.test.mjs",
+    "test:emulator": "npm --prefix functions run build && firebase emulators:exec --only auth,firestore,functions --project demo-finai \"node --test tests/firestore-emulator.test.mjs tests/functions-emulator.test.mjs\""
   },
   "dependencies": {
     "@ducanh2912/next-pwa": "^10.2.7",
@@ -44,10 +44,10 @@
     "date-fns": "^3.6.0",
     "dotenv": "^16.5.0",
     "embla-carousel-react": "^8.6.0",
-    "firebase": "^10.14.1",
+    "firebase": "^12.19.0",
     "genkit": "^1.14.1",
     "lucide-react": "^0.475.0",
-    "next": "15.5.9",
+    "next": "15.5.28",
     "next-themes": "^0.3.0",
     "patch-package": "^8.0.0",
     "react": "^18.3.1",
