@@ -78,6 +78,7 @@ export default function NotificationsView({
   const refreshInFlightRef = useRef(false);
   const [refreshCooldownUntil, setRefreshCooldownUntil] = useState(0);
   const [refreshCooldownNow, setRefreshCooldownNow] = useState(Date.now());
+  const refreshCooldownUntilRef = useRef(0);
 
   useEffect(() => {
     if (!refreshCooldownUntil) return;
@@ -132,54 +133,39 @@ export default function NotificationsView({
   };
   const refresh = async () => {
     // A ref closes the same-tick gap before React applies the disabled state.
-    if (refreshInFlightRef.current || refreshing || refreshCoolingDown) return;
+    if (refreshInFlightRef.current || refreshing || Date.now() < refreshCooldownUntilRef.current) return;
     refreshInFlightRef.current = true;
     try {
       const result = await onRefresh();
       toast({
-        title: "Business alerts refreshed",
+        title: result.createdCount ? "Business alerts refreshed" : "Business signals are up to date",
         description: result.createdCount
-          ? `${result.createdCount} new notification${result.createdCount === 1 ? "" : "s"} created.`
-          : "No new alerts. Your current business signals are up to date.",
+          ? `${result.createdCount} new alerts generated.`
+          : "No new alerts were found. Your latest business signals have been checked.",
       });
     } catch (reason) {
-      const failure = reason as {
-        message?: unknown;
-        status?: unknown;
-        statusCode?: unknown;
-        code?: unknown;
-        retryAfter?: unknown;
-        response?: { status?: unknown; headers?: { get?: (name: string) => string | null } };
-      };
+      const failure = reason as { message?: unknown; status?: unknown; code?: unknown; retryAfterSeconds?: unknown; retryAfterHeader?: unknown; previousRefreshSucceeded?: unknown };
       const message = typeof failure?.message === "string" ? failure.message : "";
-      const status = Number(failure?.status ?? failure?.statusCode ?? failure?.response?.status);
-      const isRateLimited = status === 429
-        || failure?.code === "resource-exhausted"
-        || /\b429\b|too many requests|rate.?limit/i.test(message);
-
-      if (isRateLimited) {
-        const retryAfterHeader = failure?.response?.headers?.get?.("Retry-After");
-        const retryAfterValue = failure?.retryAfter ?? retryAfterHeader;
-        const parsedRetryAfter = typeof retryAfterValue === "number"
-          ? retryAfterValue
-          : typeof retryAfterValue === "string" ? Number(retryAfterValue) : NaN;
-        // Honour a valid server-provided delay; otherwise use a short UI guard.
-        const cooldownSeconds = Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
-          ? Math.min(300, Math.ceil(parsedRetryAfter))
-          : 30;
+      const status = Number(failure?.status);
+      if (status === 429 || failure?.code === "resource-exhausted") {
+        const structured = Number(failure.retryAfterSeconds);
+        const header = typeof failure.retryAfterHeader === "string" ? Number(failure.retryAfterHeader) : NaN;
+        const cooldownSeconds = Number.isFinite(structured) && structured > 0 ? Math.ceil(structured) : Number.isFinite(header) && header > 0 ? Math.ceil(header) : 1;
+        const until = Date.now() + cooldownSeconds * 1000;
+        refreshCooldownUntilRef.current = until;
         setRefreshCooldownNow(Date.now());
-        setRefreshCooldownUntil(Date.now() + cooldownSeconds * 1000);
-        toast({
-          variant: "default",
-          title: "Please wait before refreshing again",
-          description: `The previous refresh was accepted. Try again in ${cooldownSeconds} seconds.`,
-        });
+        setRefreshCooldownUntil(until);
+        toast({ title: "Please wait before refreshing again", description: `${failure.previousRefreshSucceeded === true ? "Your previous refresh was completed recently." : "The refresh service is temporarily limiting requests."} You can refresh again in ${cooldownSeconds} seconds.` });
+      } else if (status === 401 || failure?.code === "unauthenticated") {
+        toast({ variant: "destructive", title: "Could not refresh alerts", description: "Your session has expired. Please sign in again." });
+      } else if (status === 403 || failure?.code === "permission-denied") {
+        toast({ variant: "destructive", title: "Could not refresh alerts", description: "You do not have permission to refresh alerts for this workspace." });
+      } else if (status === 500) {
+        toast({ variant: "destructive", title: "Could not refresh alerts", description: "Business alerts could not be refreshed. Please retry." });
+      } else if (failure instanceof TypeError || /network|connect|fetch/i.test(message)) {
+        toast({ variant: "destructive", title: "Could not refresh alerts", description: "Unable to connect to FinAI. Check your internet connection." });
       } else {
-        toast({
-          variant: "destructive",
-          title: "Could not refresh alerts",
-          description: message || "Check your connection and retry.",
-        });
+        toast({ variant: "destructive", title: "Could not refresh alerts", description: message || "Business alerts could not be refreshed. Please retry." });
       }
     } finally {
       refreshInFlightRef.current = false;
@@ -202,7 +188,7 @@ export default function NotificationsView({
         <p className="text-sm leading-6 text-muted-foreground">Business alerts, activity updates and useful operating insights.</p>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button variant="outline" className="min-h-11" onClick={() => void refresh()} disabled={refreshing || loading || refreshCoolingDown}>
+        <Button variant="outline" className="min-h-11" onClick={() => void refresh()} disabled={refreshInFlightRef.current || refreshing || loading || refreshCoolingDown}>
           <RefreshCw className={`mr-2 h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Checking…" : refreshCoolingDown ? `Wait ${refreshCooldownSeconds}s` : "Refresh alerts"}
         </Button>
         <Button className="min-h-11" onClick={() => void markAll()} disabled={!unreadCount || bulkWorking}>

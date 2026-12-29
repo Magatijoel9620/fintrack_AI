@@ -3,7 +3,14 @@
 import { auth } from '@/lib/firebase';
 import { friendlyAppError } from '@/lib/app-errors.mjs';
 
-type ApiErrorBody = { error?: string; message?: string };
+type ApiErrorBody = { error?: string; message?: string; retryAfterSeconds?: number; previousRefreshSucceeded?: boolean };
+
+export class NotificationApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string, readonly retryAfterSeconds?: number, readonly retryAfterHeader?: string | null, readonly previousRefreshSucceeded?: boolean) {
+    super(message);
+    this.name = 'NotificationApiError';
+  }
+}
 
 export async function callNotificationApi<TResponse>(
   path: string,
@@ -36,10 +43,8 @@ export async function callNotificationApi<TResponse>(
 
   const body = await response.json().catch(() => ({})) as ApiErrorBody & TResponse;
   if (!response.ok) {
-    const error = Object.assign(new Error(body.message ?? body.error ?? 'Notification service request failed.'), {
-      code: body.error ?? String(response.status),
-    });
-    throw new Error(friendlyAppError(error, 'FinAI could not update this notification setting. Try again.'));
+    const message = body.message ?? body.error ?? 'Notification service request failed.';
+    throw new NotificationApiError(response.status, body.error ?? String(response.status), friendlyAppError(Object.assign(new Error(message), { code: body.error ?? String(response.status) }), 'FinAI could not update this notification setting. Try again.'), body.retryAfterSeconds, response.headers.get('Retry-After'), body.previousRefreshSucceeded);
   }
   return body;
 }

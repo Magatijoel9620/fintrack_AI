@@ -838,19 +838,38 @@ export async function runManualBusinessAlertRefresh(businessId: string) {
   // Match the existing callable's 30-second manual refresh cooldown. The
   // scheduled daily sweep is independent and continues to use its own cursor.
   const refreshGuardRef = businessRef.collection("alertStates").doc("manual-refresh");
+  const nowMs = Date.now();
+  const reservationId = `${nowMs}-${Math.random().toString(36).slice(2)}`;
   await db.runTransaction(async (transaction) => {
     const current = await transaction.get(refreshGuardRef);
-    const lastRun = toMillis(current.data()?.lastRunAt);
-    if (Number.isFinite(lastRun) && Date.now() - lastRun < 30_000) {
-      const error = new Error("Business alerts were refreshed recently. Wait a few seconds before checking again.") as Error & { code?: string };
+    const data = current.data() ?? {};
+    const lastRun = toMillis(data.lastRunAt);
+    const inProgressAt = toMillis(data.inProgressAt);
+    const retryAfterSeconds = Number.isFinite(lastRun) ? Math.max(1, Math.ceil((30_000 - (nowMs - lastRun)) / 1000)) : 1;
+    if ((Number.isFinite(lastRun) && nowMs - lastRun < 30_000) || (Number.isFinite(inProgressAt) && nowMs - inProgressAt < 120_000)) {
+      const error = new Error("Business alerts were refreshed recently.") as Error & { code?: string; retryAfterSeconds?: number; previousRefreshSucceeded?: boolean };
       error.code = "resource-exhausted";
+      error.retryAfterSeconds = Number.isFinite(lastRun) && nowMs - lastRun < 30_000 ? retryAfterSeconds : Math.max(1, Math.ceil((120_000 - (nowMs - inProgressAt)) / 1000));
+      error.previousRefreshSucceeded = Number.isFinite(lastRun) && nowMs - lastRun < 30_000;
       throw error;
     }
-    transaction.set(refreshGuardRef, { lastRunAt: Timestamp.now(), updatedAt: Timestamp.now() }, { merge: true });
+    transaction.set(refreshGuardRef, { inProgressAt: Timestamp.fromMillis(nowMs), reservationId, updatedAt: Timestamp.now() }, { merge: true });
   });
 
-  const createdCount = await processBusinessAlerts(businessId);
-  return { createdCount, checkedAt: Timestamp.now().toDate().toISOString() };
+  try {
+    const createdCount = await processBusinessAlerts(businessId);
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(refreshGuardRef);
+      if (current.data()?.reservationId === reservationId) transaction.set(refreshGuardRef, { lastRunAt: Timestamp.now(), inProgressAt: null, reservationId: null, updatedAt: Timestamp.now() }, { merge: true });
+    });
+    return { createdCount, checkedAt: Timestamp.now().toDate().toISOString() };
+  } catch (error) {
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(refreshGuardRef);
+      if (current.data()?.reservationId === reservationId) transaction.set(refreshGuardRef, { inProgressAt: null, reservationId: null, updatedAt: Timestamp.now() }, { merge: true });
+    }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**

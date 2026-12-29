@@ -27,7 +27,7 @@ export type FinAINotification = {
   };
 };
 
-type RefreshResult = { createdCount: number; checkedAt: string };
+type RefreshResult = { ok: true; job: "business-alert-refresh"; createdCount: number; message: string; checkedAt: string };
 
 export function useNotifications() {
   const { user } = useAuth();
@@ -41,6 +41,7 @@ export function useNotifications() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
 
   // Receive FCM messages while the app tab is in the foreground. Background
   // messages are handled by the dedicated service worker. The preference is
@@ -272,10 +273,13 @@ export function useNotifications() {
 
   const refreshAlerts = useCallback(async () => {
     if (!uid) throw new Error("Sign in to refresh business alerts.");
+    if (refreshInFlightRef.current) throw new Error("A business alert refresh is already in progress.");
+    refreshInFlightRef.current = true;
     setRefreshing(true);
     try {
-      return await callNotificationApi<RefreshResult & { ok: true }>("/api/notifications/refresh-alerts", "POST", {});
+      return await callNotificationApi<RefreshResult>("/api/notifications/refresh-alerts", "POST", {});
     } finally {
+      refreshInFlightRef.current = false;
       setRefreshing(false);
     }
   }, [uid]);

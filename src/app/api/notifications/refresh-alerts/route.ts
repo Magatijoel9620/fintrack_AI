@@ -19,16 +19,19 @@ export async function POST(request: Request) {
 
   try {
     const result = await runManualBusinessAlertRefresh(uid);
-    return NextResponse.json({ ok: true, ...result });
+    return NextResponse.json({ ok: true, job: 'business-alert-refresh', ...result, message: result.createdCount ? 'New business alerts were generated.' : 'Business signals are up to date.' });
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
     if (code === 'permission-denied') {
       return NextResponse.json({ error: code, message: 'This account does not own the business workspace.' }, { status: 403 });
     }
     if (code === 'resource-exhausted') {
-      return NextResponse.json({ error: code, message: error instanceof Error ? error.message : 'Wait briefly before refreshing alerts again.' }, { status: 429 });
+      const retryAfterSeconds = Number((error as { retryAfterSeconds?: unknown }).retryAfterSeconds) || 1;
+      const previousRefreshSucceeded = (error as { previousRefreshSucceeded?: unknown }).previousRefreshSucceeded === true;
+      return NextResponse.json({ ok: false, error: code, message: error instanceof Error ? error.message : 'Wait briefly before refreshing alerts again.', retryAfterSeconds, previousRefreshSucceeded }, { status: 429, headers: { 'Retry-After': String(retryAfterSeconds) } });
     }
-    console.error('Manual business alert refresh failed', { code: code || 'unknown' });
-    return NextResponse.json({ error: 'alert_refresh_failed', message: 'Business alerts could not be refreshed. Check the connection and retry.' }, { status: 500 });
+    const correlationId = crypto.randomUUID();
+    console.error('Manual business alert refresh failed', { correlationId, code: code || 'unknown' });
+    return NextResponse.json({ ok: false, error: 'alert_refresh_failed', message: 'Business alerts could not be refreshed. Please retry.', correlationId }, { status: 500 });
   }
 }
