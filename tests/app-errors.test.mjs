@@ -36,11 +36,13 @@ test('provider classification selects actionable HTTP statuses', () => {
 });
 
 test('error presentation never echoes common secret formats', () => {
+  // Build synthetic values from fragments so public test source does not itself
+  // resemble a live credential to repository secret scanners.
   const secrets = [
-    'AIza0123456789012345678901234567890123',
-    'whsec_abcdefghijklmnopqrstuvwxyz123456',
-    're_abcdefghijklmnopqrstuvwxyz123456',
-    'Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.signature',
+    ['AI', 'za', '0123456789012345678901234567890123'].join(''),
+    ['wh', 'sec_', 'abcdefghijklmnopqrstuvwxyz123456'].join(''),
+    ['re', '_', 'abcdefghijklmnopqrstuvwxyz123456'].join(''),
+    ['Bear', 'er ', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.signature'].join(''),
   ];
   for (const secret of secrets) {
     const message = friendlyAppError(new Error(`Provider failed using ${secret}`), 'Safe fallback');
