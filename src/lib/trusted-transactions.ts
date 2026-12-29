@@ -1,5 +1,6 @@
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from "firebase/functions";
 import { firebaseApp, firebaseEmulatorHost, useFirebaseEmulators } from "@/lib/firebase";
+import { friendlyAppError } from "@/lib/app-errors.mjs";
 
 const FUNCTIONS_REGION = "europe-west1";
 
@@ -54,6 +55,6 @@ export async function callTrustedTransaction<TResponse>(
     if (code === "functions/unavailable" || code === "functions/deadline-exceeded") {
       throw new Error("The secure transaction service is temporarily unavailable. No client-side transaction was attempted; please retry.");
     }
-    throw new Error(message || "The secure transaction could not be completed.");
+    throw new Error(friendlyAppError({ code, message }, "The secure transaction could not be completed."));
   }
 }

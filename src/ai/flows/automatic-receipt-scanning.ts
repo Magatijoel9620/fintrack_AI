@@ -9,6 +9,7 @@ import { getAI } from '@/ai/genkit';
 import { z } from 'genkit';
 import { verifyFirebaseIdToken } from '@/lib/verify-firebase-id-token';
 import { enforceAiRateLimit, isValidImageDataUri } from '@/lib/ai-security';
+import { friendlyAppError } from '@/lib/app-errors.mjs';
 
 const ScanReceiptInputSchema = z.object({
   idToken: z.string().min(100).max(6000),
@@ -58,10 +59,29 @@ Receipt Image: {{media url=receiptDataUri}}`,
   return receiptFlow;
 }
 
-export async function scanReceipt(input: ScanReceiptInput): Promise<ScanReceiptOutput> {
+export type ScanReceiptResult =
+  | { ok: true; data: ScanReceiptOutput }
+  | { ok: false; error: string };
+
+export async function scanReceipt(input: ScanReceiptInput): Promise<ScanReceiptResult> {
   const parsed = ScanReceiptInputSchema.safeParse(input);
-  if (!parsed.success) throw new Error('Choose a smaller receipt image and try again.');
-  const uid = await verifyFirebaseIdToken(parsed.data.idToken);
-  await enforceAiRateLimit(uid, 'receipt-scan', 5);
-  return getScanReceiptFlow()({ receiptDataUri: parsed.data.receiptDataUri });
+  if (!parsed.success) return { ok: false, error: 'Choose a smaller receipt image and try again.' };
+
+  try {
+    const uid = await verifyFirebaseIdToken(parsed.data.idToken);
+    await enforceAiRateLimit(uid, 'receipt-scan', 5);
+    const data = await getScanReceiptFlow()({ receiptDataUri: parsed.data.receiptDataUri });
+    return { ok: true, data };
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : 'unclassified';
+    // Return a safe, categorized message from the Server Action. In production,
+    // Next.js intentionally redacts arbitrary thrown Server Action details.
+    console.warn('Receipt AI action failed', { code });
+    return {
+      ok: false,
+      error: friendlyAppError(error, 'FinAI could not read this receipt. Check the AI service and try again or enter the expense manually.'),
+    };
+  }
 }

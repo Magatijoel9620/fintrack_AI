@@ -19,6 +19,7 @@ import { useToast } from "@/hooks/use-toast";
 import Image from "next/image";
 import { Expense } from "@/types";
 import { useAuth } from "@/context/auth-context";
+import { friendlyAppError } from "@/lib/app-errors.mjs";
 
 export function ScanReceiptModal() {
   const { openScanReceipt, setOpenScanReceipt, setOpenAddExpense, setExpenseToEdit } = useContext(AppContext);
@@ -53,7 +54,9 @@ export function ScanReceiptModal() {
         const receiptDataUri = reader.result as string;
         if (!user) throw new Error("Please sign in again to scan receipts.");
         const idToken = await user.getIdToken();
-        const result = await scanReceipt({ idToken, receiptDataUri });
+        const scanResult = await scanReceipt({ idToken, receiptDataUri });
+        if (!scanResult.ok) throw new Error(scanResult.error);
+        const result = scanResult.data;
 
         setExpenseToEdit({
           id: '', // Empty id signifies a new expense from a scan
@@ -67,11 +70,11 @@ export function ScanReceiptModal() {
         setOpenAddExpense(true);
 
       } catch (error) {
-        console.error("Receipt scanning failed:", error);
+        console.warn("Receipt scanning failed", { code: typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "unclassified" });
         toast({
           variant: "destructive",
           title: "Scan Failed",
-          description: "Could not extract details from the receipt. Please try again or enter manually.",
+          description: friendlyAppError(error, "Could not extract details from the receipt. Please try again or enter them manually."),
         });
       } finally {
         setLoading(false);

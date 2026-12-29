@@ -10,7 +10,7 @@ import { getRateLimitDecision } from '@/lib/rate-limit-policy.mjs';
  */
 export async function enforceAiRateLimit(
   uid: string,
-  action: 'inventory' | 'advisor' | 'spending' | 'receipt-scan' | 'invoice-scan',
+  action: 'inventory' | 'advisor' | 'spending' | 'receipt-scan' | 'invoice-scan' | 'ai-diagnostic',
   limit = 10,
   windowMs = 60_000,
 ): Promise<void> {

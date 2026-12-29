@@ -10,7 +10,7 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/cron-auth.test.mjs tests/cron-routes.test.mjs tests/cron-schedule-policy.test.mjs tests/notification-core.test.mjs tests/notification-delivery.test.mjs tests/notification-webhook.test.mjs tests/financial-intelligence.test.mjs tests/p4-analytics.test.mjs tests/p3-operations.test.mjs tests/trusted-transaction-core.test.mjs tests/financial-integrity.test.mjs tests/accounting.test.mjs tests/inventory-costing.test.mjs tests/subscription-policy.test.mjs tests/image-input.test.mjs tests/rate-limit-policy.test.mjs",
+    "test": "node --test tests/app-errors.test.mjs tests/cron-auth.test.mjs tests/cron-routes.test.mjs tests/cron-schedule-policy.test.mjs tests/notification-core.test.mjs tests/notification-delivery.test.mjs tests/notification-webhook.test.mjs tests/financial-intelligence.test.mjs tests/p4-analytics.test.mjs tests/p3-operations.test.mjs tests/trusted-transaction-core.test.mjs tests/financial-integrity.test.mjs tests/accounting.test.mjs tests/inventory-costing.test.mjs tests/subscription-policy.test.mjs tests/image-input.test.mjs tests/rate-limit-policy.test.mjs",
     "test:emulator": "npm --prefix functions run build && firebase emulators:exec --only auth,firestore,functions --project demo-finai \"node --test tests/firestore-emulator.test.mjs tests/functions-emulator.test.mjs\""
   },
   "dependencies": {

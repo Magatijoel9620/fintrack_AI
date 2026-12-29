@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { useAuth } from "@/context/auth-context";
 import { askFinancialAdvisor } from "@/ai/flows/ask-financial-advisor";
+import { friendlyAppError } from "@/lib/app-errors.mjs";
 import { Loader2, Send, Bot } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Textarea } from "@/components/ui/textarea";
@@ -49,8 +50,8 @@ export default function AdvisorView() {
         setConversation(prev => [...prev, assistantMessage]);
 
     } catch (e) {
-      setError("Failed to get response from advisor. Please try again.");
-      console.error(e);
+      setError(friendlyAppError(e, "The financial advisor could not complete that request. Check the AI service and try again."));
+      console.warn("Financial advisor request failed", { code: typeof e === "object" && e !== null && "code" in e ? String((e as { code?: unknown }).code) : "unclassified" });
       // Rollback optimistic update on error
       setConversation(conversation);
     } finally {

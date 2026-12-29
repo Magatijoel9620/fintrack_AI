@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import type { FinAINotification } from "@/hooks/use-notifications";
+import { friendlyAppError } from "@/lib/app-errors.mjs";
 
 const PAGE_SIZE = 20;
 const iconFor = (notification: FinAINotification) => {
@@ -90,7 +91,7 @@ export default function NotificationsView({
   const markOne = async (item: FinAINotification, read: boolean) => {
     setWorkingId(item.id);
     try { await onMarkRead(item.id, read); }
-    catch (reason) { toast({ variant: "destructive", title: "Notification was not updated", description: reason instanceof Error ? reason.message : "Check your connection and try again." }); }
+    catch (reason) { toast({ variant: "destructive", title: "Notification was not updated", description: friendlyAppError(reason, "Check your connection and try again.") }); }
     finally { setWorkingId(null); }
   };
   const retryDelivery = async (item: FinAINotification) => {
@@ -99,7 +100,7 @@ export default function NotificationsView({
       const result = await onRetryDelivery(item.id);
       toast({ title: "Delivery retry queued", description: `Email: ${result.emailStatus.replaceAll("-", " ")} · Push: ${result.pushStatus.replaceAll("-", " ")}.` });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Delivery could not be retried", description: reason instanceof Error ? reason.message : "Check the delivery setup and try again." });
+      toast({ variant: "destructive", title: "Delivery could not be retried", description: friendlyAppError(reason, "Check the delivery setup and try again.") });
     } finally { setRetryingDeliveryId(null); }
   };
   const markAll = async () => {
@@ -108,7 +109,7 @@ export default function NotificationsView({
       const count = await onMarkAllRead();
       toast({ title: "Notifications updated", description: count ? `${count} notification${count === 1 ? "" : "s"} marked as read.` : "You have no unread notifications." });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not mark notifications as read", description: reason instanceof Error ? reason.message : "Try again." });
+      toast({ variant: "destructive", title: "Could not mark notifications as read", description: friendlyAppError(reason, "Try again.") });
     } finally { setBulkWorking(false); }
   };
   const refresh = async () => {
@@ -116,7 +117,7 @@ export default function NotificationsView({
       const result = await onRefresh();
       toast({ title: "Business alerts refreshed", description: result.createdCount ? `${result.createdCount} new notification${result.createdCount === 1 ? "" : "s"} created.` : "No new alerts. Your current business signals are up to date." });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not refresh alerts", description: reason instanceof Error ? reason.message : "Check your connection and retry." });
+      toast({ variant: "destructive", title: "Could not refresh alerts", description: friendlyAppError(reason, "Check your connection and retry.") });
     }
   };
   const loadOlder = async () => {
@@ -124,7 +125,7 @@ export default function NotificationsView({
       const count = await onLoadMore();
       if (!count) toast({ title: "You're all caught up", description: "There are no older notifications to load." });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not load older notifications", description: reason instanceof Error ? reason.message : "Check your connection and try again." });
+      toast({ variant: "destructive", title: "Could not load older notifications", description: friendlyAppError(reason, "Check your connection and try again.") });
     }
   };
 

@@ -1,0 +1,33 @@
+FinAI App Reliability Patch — 29 December 2026
+
+Added files:
+  PATCH_README.md
+  docs/APP_RELIABILITY_AI_PATCH_2026-12-29.md
+  src/app/api/diagnostics/ai/route.ts
+  src/app/api/notifications/devices/route.ts
+  src/app/api/notifications/refresh-alerts/route.ts
+  src/app/api/notifications/retry/route.ts
+  src/app/error.tsx
+  src/app/global-error.tsx
+  src/lib/app-errors.d.mts
+  src/lib/app-errors.mjs
+  src/lib/notification-api.ts
+  src/lib/server/request-auth.ts
+  tests/app-errors.test.mjs
+
+Modified files:
+  docs/VERCEL_CRON_MIGRATION.md
+  next.config.ts
+  package.json
+  src/ai/flows/inventory-assistant.ts
+  src/ai/flows/automatic-receipt-scanning.ts
+  src/ai/genkit.ts
+  src/components/advisor-view.tsx
+  src/components/inventory/ai-view.tsx
+  src/components/inventory/notifications-view.tsx
+  src/components/modals/scan-receipt-modal.tsx
+  src/hooks/use-notifications.ts
+  src/hooks/use-push-notifications.ts
+  src/lib/ai-security.ts
+  src/lib/server/cron-jobs.ts
+  src/lib/trusted-transactions.ts

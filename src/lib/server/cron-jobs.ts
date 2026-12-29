@@ -44,6 +44,7 @@ import {
   buildNotificationEmail,
   notificationEmailIdempotencyKey,
   resolveDeliveryChannelStatus,
+  canRetryNotificationDeliveryChannel,
 } from "../../../functions/src/notification-delivery-core.js";
 
 const SUPPORTED_CURRENCIES = new Set(["KES", "USD", "EUR", "GBP", "JPY"]);
@@ -818,6 +819,119 @@ export async function processNotificationDelivery(businessId: string, notificati
  * this worker resumes a Firestore cursor and processes a small batch each time,
  * staying safely below cron-job.org's 30-second HTTP timeout.
  */
+/**
+ * Authenticated owner-triggered refresh. This replaces the old
+ * refreshBusinessAlerts Firebase callable so Spark/Vercel deployments can
+ * request an immediate scan without deploying Cloud Functions.
+ */
+export async function runManualBusinessAlertRefresh(businessId: string) {
+  ensureAdmin();
+  const businessRef = db.doc(`businesses/${businessId}`);
+  const businessSnapshot = await businessRef.get();
+  const business = businessSnapshot.data();
+  if (!businessSnapshot.exists || business?.id !== businessId || business?.ownerId !== businessId) {
+    const error = new Error("This account does not own the business workspace.") as Error & { code?: string };
+    error.code = "permission-denied";
+    throw error;
+  }
+
+  // Match the existing callable's 30-second manual refresh cooldown. The
+  // scheduled daily sweep is independent and continues to use its own cursor.
+  const refreshGuardRef = businessRef.collection("alertStates").doc("manual-refresh");
+  await db.runTransaction(async (transaction) => {
+    const current = await transaction.get(refreshGuardRef);
+    const lastRun = toMillis(current.data()?.lastRunAt);
+    if (Number.isFinite(lastRun) && Date.now() - lastRun < 30_000) {
+      const error = new Error("Business alerts were refreshed recently. Wait a few seconds before checking again.") as Error & { code?: string };
+      error.code = "resource-exhausted";
+      throw error;
+    }
+    transaction.set(refreshGuardRef, { lastRunAt: Timestamp.now(), updatedAt: Timestamp.now() }, { merge: true });
+  });
+
+  const createdCount = await processBusinessAlerts(businessId);
+  return { createdCount, checkedAt: Timestamp.now().toDate().toISOString() };
+}
+
+/**
+ * Owner-triggered retry for a notification's email/push delivery channels.
+ * Replaces the old retryNotificationDelivery callable so this action remains
+ * available on Firebase Spark with the Vercel-hosted trusted backend.
+ */
+export async function runNotificationDeliveryRetry(businessId: string, notificationId: string) {
+  ensureAdmin();
+  const businessRef = db.doc(`businesses/${businessId}`);
+  const notificationRef = businessRef.collection("notifications").doc(notificationId);
+  const deliveryRef = businessRef.collection("notificationDeliveries").doc(notificationId);
+
+  await db.runTransaction(async (transaction) => {
+    const userRef = db.doc(`users/${businessId}`);
+    const [businessSnapshot, userSnapshot, notificationSnapshot, deliverySnapshot] = await Promise.all([
+      transaction.get(businessRef),
+      transaction.get(userRef),
+      transaction.get(notificationRef),
+      transaction.get(deliveryRef),
+    ]);
+    const business = businessSnapshot.data();
+    if (!businessSnapshot.exists || business?.id !== businessId || business?.ownerId !== businessId) {
+      const error = new Error("This account does not own the business workspace.") as Error & { code?: string };
+      error.code = "permission-denied";
+      throw error;
+    }
+    if (!notificationSnapshot.exists) {
+      const error = new Error("The notification no longer exists.") as Error & { code?: string };
+      error.code = "not-found";
+      throw error;
+    }
+
+    const delivery = deliverySnapshot.data() ?? {};
+    const lastRetry = toMillis(delivery.lastManualRetryAt);
+    if (Number.isFinite(lastRetry) && Date.now() - lastRetry < 60_000) {
+      const error = new Error("This notification was retried recently. Wait one minute before trying again.") as Error & { code?: string };
+      error.code = "resource-exhausted";
+      throw error;
+    }
+    const activeLease = ([delivery.email, delivery.push] as Array<Record<string, unknown> | undefined>)
+      .filter(Boolean)
+      .some((channel) => channel?.status === "sending" && toMillis(channel.leaseUntil) > Date.now());
+    if (activeLease) {
+      const error = new Error("A delivery attempt is already in progress.") as Error & { code?: string };
+      error.code = "failed-precondition";
+      throw error;
+    }
+
+    const preferences = readNotificationPreferences(userSnapshot.data());
+    const retryable = canRetryNotificationDeliveryChannel(
+      delivery.email as Record<string, unknown> | undefined,
+      notificationPreferenceEnabled(preferences, "deliveryEmailEnabled"),
+    ) || canRetryNotificationDeliveryChannel(
+      delivery.push as Record<string, unknown> | undefined,
+      notificationPreferenceEnabled(preferences, "deliveryPushEnabled"),
+    );
+    if (deliverySnapshot.exists && !retryable) {
+      const error = new Error("There is no failed or retryable delivery channel for this notification.") as Error & { code?: string };
+      error.code = "failed-precondition";
+      throw error;
+    }
+
+    transaction.set(deliveryRef, {
+      notificationId,
+      businessId,
+      lastManualRetryAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    }, { merge: true });
+  });
+
+  const initialized = await initializeNotificationDelivery(businessId, notificationId, true);
+  await processNotificationDelivery(businessId, notificationId);
+  const current = await initialized.deliveryRef.get();
+  const state = current.data() ?? {};
+  return {
+    emailStatus: String((state.email as Record<string, unknown> | undefined)?.status ?? "unknown"),
+    pushStatus: String((state.push as Record<string, unknown> | undefined)?.status ?? "unknown"),
+  };
+}
+
 export async function runBusinessAlertsCronBatch(now = new Date()) {
   ensureAdmin();
   const wrapped = await withCronLock("business-alerts", async () => {

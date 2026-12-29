@@ -4,6 +4,18 @@ import { googleAI } from '@genkit-ai/googleai';
 type GenkitInstance = ReturnType<typeof genkit>;
 let instance: GenkitInstance | undefined;
 
+export const FINAI_GEMINI_MODEL = 'googleai/gemini-3.8-flash';
+
+function configuredGeminiApiKey(): string {
+  return [process.env.GOOGLE_GENAI_API_KEY, process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY]
+    .map((value) => String(value ?? '').trim())
+    .find(Boolean) ?? '';
+}
+
+export function isGeminiConfigured(): boolean {
+  return Boolean(configuredGeminiApiKey());
+}
+
 /**
  * Build Genkit lazily so a missing provider key is handled by the server
  * action's normal error response rather than crashing a Server Component
@@ -12,10 +24,7 @@ let instance: GenkitInstance | undefined;
 export function getAI(): GenkitInstance {
   if (instance) return instance;
 
-  const googleApiKey =
-    process.env.GOOGLE_GENAI_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY;
+  const googleApiKey = configuredGeminiApiKey();
 
   if (!googleApiKey) {
     throw new Error('Gemini API key is not configured on the server.');
@@ -23,7 +32,7 @@ export function getAI(): GenkitInstance {
 
   instance = genkit({
     plugins: [googleAI({ apiKey: googleApiKey })],
-    model: 'googleai/gemini-3.8-flash',
+    model: FINAI_GEMINI_MODEL,
   });
 
   return instance;

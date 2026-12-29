@@ -6,6 +6,7 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "@/lib/firebase-admin";
 import { getFirestore } from "firebase-admin/firestore";
 import { enforceAiRateLimit } from "@/lib/ai-security";
+import { friendlyAppError } from "@/lib/app-errors.mjs";
 
 const Input = z.object({
   idToken: z.string().min(100).max(6000),
@@ -97,18 +98,16 @@ export async function inventoryAssistant(input: z.infer<typeof Input>): Promise<
     return { answer: result.answer };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown server error";
+    const code = typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code)
+      : undefined;
+    // Do not log raw provider error payloads or configuration values.
     console.error("inventoryAssistant failed", {
       name: error instanceof Error ? error.name : "UnknownError",
-      code: typeof error === "object" && error !== null && "code" in error
-        ? String((error as { code?: unknown }).code)
-        : undefined,
-      message,
+      code: code ?? "unclassified",
     });
-    if (message.includes("FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON") || message.includes("default credentials") || message.includes("Could not load the default credentials")) {
-      return { error: "FinAI's secure data connection is not configured. Add Firebase Admin service-account credentials to the server environment." };
-    }
-    if (message.includes("request limit")) return { error: message };
-    return { error: "The AI assistant could not complete that request. Check the server AI configuration and try again." };
+    if (message.toLowerCase().includes("request limit")) return { error: friendlyAppError(error, message) };
+    return { error: friendlyAppError(error, "The AI assistant could not complete that request. Check the server AI configuration and try again.") };
   }
 }
 

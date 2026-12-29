@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { collection, getCountFromServer, getDocs, limit, onSnapshot, orderBy, query, serverTimestamp, updateDoc, writeBatch, doc, where, startAfter, type QueryDocumentSnapshot, type DocumentData } from "firebase/firestore";
 import { db, firebaseApp } from "@/lib/firebase";
 import { useAuth } from "@/context/auth-context";
-import { callTrustedTransaction } from "@/lib/trusted-transactions";
+import { callNotificationApi } from "@/lib/notification-api";
 
 export type NotificationSeverity = "info" | "success" | "warning" | "critical";
 export type FinAINotification = {
@@ -274,7 +274,7 @@ export function useNotifications() {
     if (!uid) throw new Error("Sign in to refresh business alerts.");
     setRefreshing(true);
     try {
-      return await callTrustedTransaction<RefreshResult>("refreshBusinessAlerts", {});
+      return await callNotificationApi<RefreshResult & { ok: true }>("/api/notifications/refresh-alerts", "POST", {});
     } finally {
       setRefreshing(false);
     }
@@ -282,7 +282,11 @@ export function useNotifications() {
 
   const retryDelivery = useCallback(async (notificationId: string) => {
     if (!uid || !notificationId) throw new Error("Notification workspace is unavailable.");
-    return await callTrustedTransaction<{ emailStatus: string; pushStatus: string }>("retryNotificationDelivery", { notificationId });
+    return await callNotificationApi<{ ok: true; emailStatus: string; pushStatus: string }>(
+      "/api/notifications/retry",
+      "POST",
+      { notificationId },
+    );
   }, [uid]);
 
   return { notifications: visibleNotifications, hasMore, loadingMore, loadMore, unreadCount, loading, error, refreshing, markRead, markAllRead, refreshAlerts, retryDelivery };
