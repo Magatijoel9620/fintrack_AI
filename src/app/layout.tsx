@@ -1,14 +1,13 @@
 import type { Metadata } from "next";
-import { Inter, Manrope } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 import { AuthProvider } from "@/context/auth-context";
 import { InventoryProvider } from "@/context/inventory-context";
 import { AppProvider } from "@/context/app-context";
 import { Toaster } from "@/components/ui/toaster";
+import DeploymentUpdateGuard from "@/components/deployment-update-guard";
+import { getDeploymentVersion } from "@/lib/deployment-version.mjs";
 
-const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
-const manrope = Manrope({ subsets: ["latin"], variable: "--font-manrope" });
 export const metadata: Metadata = {
   title: "FinAI — Inventory & Business Finance",
   description:
@@ -25,8 +24,9 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body
-        className={`${inter.variable} ${manrope.variable} font-body antialiased`}
+        className="font-body antialiased"
       >
+        <DeploymentUpdateGuard deploymentVersion={getDeploymentVersion()} />
         <ThemeProvider
           attribute="class"
           defaultTheme="light"
