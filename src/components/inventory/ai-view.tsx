@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,7 @@ export default function AIView() {
   const [q, setQ] = useState("");
   const [answer, setAnswer] = useState("");
   const [loading, setLoading] = useState(false);
+  const requestInFlightRef = useRef(false);
   const [loadingStage, setLoadingStage] = useState(0);
   const [checkingAI, setCheckingAI] = useState(false);
   const [aiConnection, setAiConnection] = useState<"unknown" | "connected" | "failed">("unknown");
@@ -67,7 +68,8 @@ export default function AIView() {
 
   const ask = async (question = q) => {
     const prompt = question.trim();
-    if (!prompt || loading) return;
+    if (!prompt || loading || requestInFlightRef.current) return;
+    requestInFlightRef.current = true;
     setLoading(true); setAnswer("");
     try {
       const currentUser = auth?.currentUser;
@@ -84,7 +86,7 @@ export default function AIView() {
     } catch (error) {
       const message = friendlyAppError(error, "The AI assistant could not complete that analysis. Check the service configuration and try again.");
       toast({variant:"destructive", title:"Couldn't complete the analysis", description: message});
-    } finally { setLoading(false); }
+    } finally { requestInFlightRef.current = false; setLoading(false); }
   };
   return <div className="mx-auto min-w-0 max-w-6xl space-y-4 sm:space-y-6">
     <section className="relative overflow-hidden rounded-2xl bg-[#0c1427] p-4 text-white sm:rounded-3xl sm:p-6 md:p-8"><div className="absolute -right-10 -top-16 h-64 w-64 rounded-full bg-[#3d65c2]/30 blur-3xl"/><div className="relative flex flex-col gap-5 md:flex-row md:items-center md:justify-between"><div className="max-w-2xl"><Badge className="mb-3 border-white/15 bg-white/10 text-white"><Sparkles className="mr-1 h-3 w-3"/>Gemini-powered insights</Badge><h2 className="font-headline text-2xl font-bold tracking-tight sm:text-3xl">Make your inventory work smarter.</h2><p className="mt-2 text-sm leading-6 text-slate-300">Ask practical questions about stock, sales and purchasing. Answers are grounded in records loaded securely from your signed-in business account.</p></div><div className="grid grid-cols-2 gap-3"><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><PackageSearch className="mb-2 h-5 w-5 text-[#b1c1e7]"/><p className="text-2xl font-semibold">{products.length}</p><p className="text-xs text-slate-300">Products tracked</p></div><div className="rounded-2xl border border-white/10 bg-white/5 p-4"><AlertTriangle className="mb-2 h-5 w-5 text-amber-300"/><p className="text-2xl font-semibold">{lowStock.length}</p><p className="text-xs text-slate-300">At reorder level</p></div></div></div></section>

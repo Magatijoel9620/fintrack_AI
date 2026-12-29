@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getAI, FINAI_GEMINI_MODEL, isGeminiConfigured } from '@/ai/genkit';
+import { getAI, FINAI_GEMINI_MODEL, configuredGeminiVariable, isGeminiConfigured } from '@/ai/genkit';
 import { enforceAiRateLimit } from '@/lib/ai-security';
 import { classifyAIProviderError, friendlyAppError } from '@/lib/app-errors.mjs';
 import { requireRequestUid, RequestAuthError } from '@/lib/server/request-auth';
@@ -41,24 +41,18 @@ export async function POST(request: Request) {
     }, { status: 503 });
   }
 
+  const correlationId = crypto.randomUUID();
+  const startedAt = Date.now();
   try {
-    // A deliberately tiny live inference confirms that the deployed key,
-    // provider access and configured model all work end-to-end.
-    const response = await getAI().generate({ prompt: 'Reply with exactly the text FINAI_OK.' });
-    if (!response.text?.trim()) throw new Error('Gemini returned an empty response during the connectivity check.');
-    return NextResponse.json({
-      ok: true,
-      provider: 'Google Gemini',
-      model: FINAI_GEMINI_MODEL,
-      checkedAt: new Date().toISOString(),
-    });
+    const ai = getAI();
+    const response = await ai.generate({ prompt: 'Reply with exactly the text FINAI_GEMINI_OK.', abortSignal: AbortSignal.timeout(10_000), config: { maxOutputTokens: 32 } });
+    if (!response.text?.trim()) throw Object.assign(new Error('Gemini returned an empty response.'), { code: 'empty-response' });
+    console.info('FINAI_AI_DIAGNOSTIC', { correlationId, stage: 'generation', outcome: 'passed', elapsedMs: Date.now() - startedAt, keyVariable: configuredGeminiVariable() });
+    return NextResponse.json({ ok: true, provider: 'googleai', model: FINAI_GEMINI_MODEL, checks: { configuration: 'passed', provider_authentication: 'passed', model_access: 'passed', generation: 'passed' }, correlationId, elapsedMs: Date.now() - startedAt });
   } catch (error) {
     const category = classifyAIProviderError(error);
-    console.error('FinAI Gemini connectivity check failed', { code: category.code });
-    return NextResponse.json({
-      ok: false,
-      error: category.code,
-      message: friendlyAppError(error, 'FinAI could not connect to Google Gemini. Check the server AI configuration and retry.'),
-    }, { status: category.status });
+    const stage = category.code === 'ai_genkit_error' ? 'genkit_initialization' : 'provider_generation';
+    console.error('FINAI_AI_DIAGNOSTIC', { correlationId, stage, category: category.code, elapsedMs: Date.now() - startedAt, keyVariable: configuredGeminiVariable() });
+    return NextResponse.json({ ok: false, error: category.code, stage, message: friendlyAppError(Object.assign(error instanceof Error ? error : new Error('AI diagnostic failed.'), { code: category.code }), 'FinAI could not connect to Google Gemini. Check the server AI configuration and retry.'), correlationId, elapsedMs: Date.now() - startedAt }, { status: category.status });
   }
 }

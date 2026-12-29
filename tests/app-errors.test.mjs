@@ -29,6 +29,9 @@ test('AI quota and model failures receive distinct safe explanations', () => {
 
 test('provider classification selects actionable HTTP statuses', () => {
   assert.deepEqual(classifyAIProviderError(new Error('API key not valid')), { code: 'ai_invalid_credentials', status: 503 });
+  assert.deepEqual(classifyAIProviderError(Object.assign(new Error('UNAVAILABLE'), { code: 'UNAVAILABLE' })), { code: 'ai_provider_unreachable', status: 503 });
+  assert.deepEqual(classifyAIProviderError(Object.assign(new Error('request deadline exceeded'), { code: 'deadline-exceeded' })), { code: 'ai_provider_timeout', status: 504 });
+  assert.deepEqual(classifyAIProviderError(Object.assign(new Error('rate limited'), { code: '429' })), { code: 'ai_quota_exceeded', status: 429 });
   assert.deepEqual(classifyAIProviderError(Object.assign(new Error('unauthenticated'), { code: 'UNAUTHENTICATED' })), { code: 'ai_invalid_credentials', status: 503 });
   assert.deepEqual(classifyAIProviderError(Object.assign(new Error('API key rejected'), { code: 'PERMISSION_DENIED' })), { code: 'ai_invalid_credentials', status: 503 });
   assert.deepEqual(classifyAIProviderError(new Error('RESOURCE_EXHAUSTED quota')), { code: 'ai_quota_exceeded', status: 429 });

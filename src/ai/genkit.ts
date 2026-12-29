@@ -16,6 +16,13 @@ export function isGeminiConfigured(): boolean {
   return Boolean(configuredGeminiApiKey());
 }
 
+export function configuredGeminiVariable(): string | null {
+  for (const name of ['GOOGLE_GENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'] as const) {
+    if (String(process.env[name] ?? '').trim()) return name;
+  }
+  return null;
+}
+
 /**
  * Build Genkit lazily so a missing provider key is handled by the server
  * action's normal error response rather than crashing a Server Component

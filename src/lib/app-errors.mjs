@@ -41,6 +41,13 @@ export function friendlyAppError(error, fallback = 'FinAI could not complete tha
   if (code === 'functions/internal' || code === 'functions/unavailable' || code === 'functions/deadline-exceeded' || normalized.includes('internal[0]')) {
     return 'The secure backend could not complete this operation. No client-side write fallback was attempted. Check the backend deployment and server logs, then retry.';
   }
+  if (code === 'ai_context_error') return 'FinAI could not load the business information for this request. Check workspace access and try again.';
+  if (code === 'ai_provider_timeout') return 'The AI request took too long. Please shorten the question and try again.';
+  if (code === 'ai_provider_unreachable') return 'Gemini is temporarily unavailable. Please try again shortly.';
+  if (code === 'ai_model_unavailable') return 'The configured Gemini model is unavailable to this project. Check model access in Google AI Studio.';
+  if (code === 'ai_invalid_credentials') return 'Gemini rejected the configured server credentials. Check the GOOGLE_GENAI_API_KEY value and Google API restrictions in Vercel.';
+  if (code === 'ai_quota_exceeded') return 'Gemini is rate-limiting requests or the project quota is exhausted. Please try again later.';
+  if (code === 'ai_genkit_error') return 'FinAI could not initialize its Gemini integration. Check the server runtime logs and redeploy.';
   if (code === 'resource-exhausted' || code === 'functions/resource-exhausted' || code === '429') {
     return message && !hasSensitiveValue(message) ? message : 'This action has reached its request limit. Wait briefly and try again.';
   }
@@ -87,8 +94,11 @@ export function classifyAIProviderError(error) {
   if (code === '404' || code.includes('not_found') || message.includes('model not found') || message.includes('not_found') || message.includes('404')) {
     return { code: 'ai_model_unavailable', status: 503 };
   }
-  if (message.includes('fetch failed') || message.includes('enotfound') || message.includes('timed out') || message.includes('timeout') || error?.name === 'AbortError') {
+  if (code === 'deadline_exceeded' || code === 'deadline-exceeded' || message.includes('deadline exceeded') || message.includes('timed out') || message.includes('timeout') || error?.name === 'AbortError') {
+    return { code: 'ai_provider_timeout', status: 504 };
+  }
+  if (code === '503' || code === 'unavailable' || code === 'service_unavailable' || message.includes('service unavailable') || message.includes('unavailable') || message.includes('fetch failed') || message.includes('enotfound')) {
     return { code: 'ai_provider_unreachable', status: 503 };
   }
-  return { code: 'ai_provider_error', status: 502 };
+  return { code: 'ai_genkit_error', status: 502 };
 }
