@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowRight, Bell, Check, CheckCheck, CircleCheck, Info, Mail, RefreshCw, Smartphone, TrendingUp } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,7 +8,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import type { FinAINotification } from "@/hooks/use-notifications";
-import { friendlyAppError } from "@/lib/app-errors.mjs";
 
 const PAGE_SIZE = 20;
 const iconFor = (notification: FinAINotification) => {
@@ -76,6 +75,25 @@ export default function NotificationsView({
   const [bulkWorking, setBulkWorking] = useState(false);
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
+  const refreshInFlightRef = useRef(false);
+  const [refreshCooldownUntil, setRefreshCooldownUntil] = useState(0);
+  const [refreshCooldownNow, setRefreshCooldownNow] = useState(Date.now());
+
+  useEffect(() => {
+    if (!refreshCooldownUntil) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setRefreshCooldownNow(now);
+      if (now >= refreshCooldownUntil) {
+        setRefreshCooldownUntil(0);
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [refreshCooldownUntil]);
+
+  const refreshCooldownSeconds = Math.max(0, Math.ceil((refreshCooldownUntil - refreshCooldownNow) / 1000));
+  const refreshCoolingDown = refreshCooldownSeconds > 0;
 
   const filtered = useMemo(() => {
     const needle = filterQuery.trim().toLocaleLowerCase();
@@ -91,7 +109,7 @@ export default function NotificationsView({
   const markOne = async (item: FinAINotification, read: boolean) => {
     setWorkingId(item.id);
     try { await onMarkRead(item.id, read); }
-    catch (reason) { toast({ variant: "destructive", title: "Notification was not updated", description: friendlyAppError(reason, "Check your connection and try again.") }); }
+    catch (reason) { toast({ variant: "destructive", title: "Notification was not updated", description: reason instanceof Error ? reason.message : "Check your connection and try again." }); }
     finally { setWorkingId(null); }
   };
   const retryDelivery = async (item: FinAINotification) => {
@@ -100,7 +118,7 @@ export default function NotificationsView({
       const result = await onRetryDelivery(item.id);
       toast({ title: "Delivery retry queued", description: `Email: ${result.emailStatus.replaceAll("-", " ")} · Push: ${result.pushStatus.replaceAll("-", " ")}.` });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Delivery could not be retried", description: friendlyAppError(reason, "Check the delivery setup and try again.") });
+      toast({ variant: "destructive", title: "Delivery could not be retried", description: reason instanceof Error ? reason.message : "Check the delivery setup and try again." });
     } finally { setRetryingDeliveryId(null); }
   };
   const markAll = async () => {
@@ -109,15 +127,62 @@ export default function NotificationsView({
       const count = await onMarkAllRead();
       toast({ title: "Notifications updated", description: count ? `${count} notification${count === 1 ? "" : "s"} marked as read.` : "You have no unread notifications." });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not mark notifications as read", description: friendlyAppError(reason, "Try again.") });
+      toast({ variant: "destructive", title: "Could not mark notifications as read", description: reason instanceof Error ? reason.message : "Try again." });
     } finally { setBulkWorking(false); }
   };
   const refresh = async () => {
+    // A ref closes the same-tick gap before React applies the disabled state.
+    if (refreshInFlightRef.current || refreshing || refreshCoolingDown) return;
+    refreshInFlightRef.current = true;
     try {
       const result = await onRefresh();
-      toast({ title: "Business alerts refreshed", description: result.createdCount ? `${result.createdCount} new notification${result.createdCount === 1 ? "" : "s"} created.` : "No new alerts. Your current business signals are up to date." });
+      toast({
+        title: "Business alerts refreshed",
+        description: result.createdCount
+          ? `${result.createdCount} new notification${result.createdCount === 1 ? "" : "s"} created.`
+          : "No new alerts. Your current business signals are up to date.",
+      });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not refresh alerts", description: friendlyAppError(reason, "Check your connection and retry.") });
+      const failure = reason as {
+        message?: unknown;
+        status?: unknown;
+        statusCode?: unknown;
+        code?: unknown;
+        retryAfter?: unknown;
+        response?: { status?: unknown; headers?: { get?: (name: string) => string | null } };
+      };
+      const message = typeof failure?.message === "string" ? failure.message : "";
+      const status = Number(failure?.status ?? failure?.statusCode ?? failure?.response?.status);
+      const isRateLimited = status === 429
+        || failure?.code === "resource-exhausted"
+        || /\b429\b|too many requests|rate.?limit/i.test(message);
+
+      if (isRateLimited) {
+        const retryAfterHeader = failure?.response?.headers?.get?.("Retry-After");
+        const retryAfterValue = failure?.retryAfter ?? retryAfterHeader;
+        const parsedRetryAfter = typeof retryAfterValue === "number"
+          ? retryAfterValue
+          : typeof retryAfterValue === "string" ? Number(retryAfterValue) : NaN;
+        // Honour a valid server-provided delay; otherwise use a short UI guard.
+        const cooldownSeconds = Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
+          ? Math.min(300, Math.ceil(parsedRetryAfter))
+          : 30;
+        setRefreshCooldownNow(Date.now());
+        setRefreshCooldownUntil(Date.now() + cooldownSeconds * 1000);
+        toast({
+          variant: "default",
+          title: "Please wait before refreshing again",
+          description: `The previous refresh was accepted. Try again in ${cooldownSeconds} seconds.`,
+        });
+      } else {
+        toast({
+          variant: "destructive",
+          title: "Could not refresh alerts",
+          description: message || "Check your connection and retry.",
+        });
+      }
+    } finally {
+      refreshInFlightRef.current = false;
     }
   };
   const loadOlder = async () => {
@@ -125,7 +190,7 @@ export default function NotificationsView({
       const count = await onLoadMore();
       if (!count) toast({ title: "You're all caught up", description: "There are no older notifications to load." });
     } catch (reason) {
-      toast({ variant: "destructive", title: "Could not load older notifications", description: friendlyAppError(reason, "Check your connection and try again.") });
+      toast({ variant: "destructive", title: "Could not load older notifications", description: reason instanceof Error ? reason.message : "Check your connection and try again." });
     }
   };
 
@@ -137,8 +202,8 @@ export default function NotificationsView({
         <p className="text-sm leading-6 text-muted-foreground">Business alerts, activity updates and useful operating insights.</p>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button variant="outline" className="min-h-11" onClick={() => void refresh()} disabled={refreshing || loading}>
-          <RefreshCw className={`mr-2 h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Checking…" : "Refresh alerts"}
+        <Button variant="outline" className="min-h-11" onClick={() => void refresh()} disabled={refreshing || loading || refreshCoolingDown}>
+          <RefreshCw className={`mr-2 h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />{refreshing ? "Checking…" : refreshCoolingDown ? `Wait ${refreshCooldownSeconds}s` : "Refresh alerts"}
         </Button>
         <Button className="min-h-11" onClick={() => void markAll()} disabled={!unreadCount || bulkWorking}>
           <CheckCheck className="mr-2 h-4 w-4" />{bulkWorking ? "Updating…" : "Mark all read"}
