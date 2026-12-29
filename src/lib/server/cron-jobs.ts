@@ -20,6 +20,8 @@ import {
 import { getAuth } from "firebase-admin/auth";
 import { getMessaging } from "firebase-admin/messaging";
 import { getFirebaseAdminApp } from "@/lib/firebase-admin";
+import { safeCronErrorDetails } from "./cron-diagnostics.mjs";
+import { shouldSkipPlatformMetricsRefresh } from "./cron-schedule-policy.mjs";
 import {
   DAY_MS,
   toMillis,
@@ -99,7 +101,7 @@ async function withCronLock<T>(jobName: string, work: () => Promise<T>): Promise
     await db.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(lockRef);
       if (snapshot.exists && snapshot.data()?.token === token) transaction.delete(lockRef);
-    }).catch((error) => console.error("Cron lock release failed", { jobName, error: error instanceof Error ? error.message : "unknown" }));
+    }).catch((error) => console.error("Cron lock release failed", { jobName, ...safeCronErrorDetails(error) }));
   }
 }
 
@@ -212,7 +214,7 @@ export async function processBusinessAlerts(businessId: string, now = new Date()
   if (!businessSnapshot.exists) return 0;
   const business = businessSnapshot.data()!;
   if (business.id !== businessId || business.ownerId !== businessId) {
-    console.warn("Notification scan skipped for an unverified business owner", { businessId });
+    console.warn("Notification scan skipped for an unverified business owner");
     return 0;
   }
   const preferences = readNotificationPreferences(userSnapshot.data());
@@ -446,7 +448,7 @@ export async function initializeNotificationDelivery(businessId: string, notific
       recipient = String(authUser.email ?? "").trim();
       recipientVerified = authUser.emailVerified === true;
     } catch (error) {
-      console.warn("Notification email recipient could not be resolved", { businessId, code: (error as { code?: string })?.code ?? "unknown" });
+      console.warn("Notification email recipient could not be resolved", safeCronErrorDetails(error));
     }
   }
   const deviceSnapshot = pushEnabled
@@ -868,10 +870,7 @@ export async function runBusinessAlertsCronBatch(now = new Date()) {
         pageProcessed += 1;
       } catch (error) {
         pageFailed += 1;
-        console.error("Business alert cron item failed", {
-          businessId: businessDocument.id,
-          message: error instanceof Error ? error.message : "unknown",
-        });
+        console.error("Business alert cron item failed", safeCronErrorDetails(error));
       }
       nextCursor = businessDocument.id;
     }
@@ -970,11 +969,7 @@ export async function runNotificationDeliveryCronBatch() {
         processed += 1;
       } catch (error) {
         failed += 1;
-        console.error("Notification delivery cron item failed", {
-          businessId: item.businessId,
-          notificationId: item.notificationId,
-          message: error instanceof Error ? error.message : "unknown",
-        });
+        console.error("Notification delivery cron item failed", safeCronErrorDetails(error));
       }
     });
     return {
@@ -999,7 +994,7 @@ export async function runPlatformMetricsCron() {
     const stateRef = db.doc("finaiCronState/platform-metrics");
     const state = (await stateRef.get()).data() ?? {};
     const lastRunAt = toMillis(state.lastRunAt);
-    if (Number.isFinite(lastRunAt) && Date.now() - lastRunAt < 55 * 60_000) {
+    if (shouldSkipPlatformMetricsRefresh(state.lastStatus, lastRunAt, Date.now())) {
       return { skipped: true, reason: "refreshed-within-55-minutes" };
     }
 

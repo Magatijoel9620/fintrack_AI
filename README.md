@@ -192,6 +192,8 @@ Contributions, constructive feedback, feature suggestions and collaboration oppo
 
 For development setup, refer to the project's environment example and setup instructions where applicable.
 
+For production scheduled API setup and troubleshooting, see [Vercel Cron troubleshooting](./VERCEL_CRON_TROUBLESHOOTING.md).
+
 ## 📌 Project Status
 
 **FinAI is under active development and product improvement.**
